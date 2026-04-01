@@ -1,0 +1,1343 @@
+<!DOCTYPE html>
+<html>
+
+<head>
+  <title>Form Submission</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+
+  <link rel="stylesheet"
+    href="https://cdnjs.cloudflare.com/ajax/libs/intl-tel-input/17.0.19/css/intlTelInput.min.css" />
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/intl-tel-input/17.0.19/js/intlTelInput.min.js"></script>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/intl-tel-input/17.0.19/js/utils.js"></script>
+  <script src="https://www.google.com/recaptcha/api.js" async defer></script>
+  <script src="https://cdn.jsdelivr.net/npm/signature_pad@4.1.7/dist/signature_pad.umd.min.js"></script>
+  <script src="/static/app-config.js"></script>
+
+  <link rel="stylesheet" href="/static/style.css">
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&display=swap" rel="stylesheet">
+</head>
+
+<div id="jobPopup" style="display:none; position:fixed; top:0; left:0; width:100%; height:100%; background:rgba(0,0,0,0.6); z-index:9999;">
+  <div style="background:white; padding:30px; margin:100px auto; width:320px; text-align:center; border-radius:10px;">
+    <h3>🎉 Job Submitted</h3>
+    <p id="jobIdText" style="margin:15px 0; font-weight:600;"></p>
+    <button onclick="closePopup()" class="btn-primary">OK</button>
+  </div>
+</div>
+
+
+<body class="render-body">
+
+  <div class="render-card">
+    <div id="validationWarning" style="display:none; color:#b91c1c; background:#fee2e2; border:1px solid #fecaca; border-radius:12px; padding:16px; margin-bottom:20px; text-align:left;"></div>
+    <div id="successMessage" style="display:none; text-align:center; padding:60px 20px;">
+      <div id="successIcon" style="font-size:64px; margin-bottom:24px;">📄</div>
+      <h2 id="successTitle" style="color:var(--text-primary); margin-bottom:12px;">Job Preview</h2>
+      <p id="successDesc" style="color:var(--text-secondary); font-size:16px;">Please review the generated script before
+        final submission.</p>
+
+      <div style="margin-top:30px; text-align:left;">
+        <h3 style="margin-bottom:10px;">Generated Script</h3>
+        <textarea id="generatedScript"
+          style="background:black; color:lime; padding:15px; border-radius:8px; width:100%; height:300px; font-family:monospace; resize:vertical;"></textarea>
+        <div style="display:flex; gap:10px; margin-top:15px; justify-content:center;">
+          <button id="downloadScriptBtn" class="btn-primary" style="flex:1;">Download Script</button>
+          <button id="finalSubmitBtn" class="btn-primary" style="flex:1; background:var(--primary);">Submit</button>
+        </div>
+      </div>
+
+      <button id="submitAnotherBtn" onclick="location.reload()" class="btn-primary"
+        style="margin-top:24px; background:white; color:var(--primary); border:1px solid var(--border-color); display:none;">
+        Submit Another Response
+      </button>
+    </div>
+
+
+    <form id="dynamicForm">
+      <!-- Fields rendered here -->
+      <div style="text-align:center; padding:40px;">
+        <div
+          style="width:40px; height:40px; border:3px solid #eee; border-top:3px solid #4f46e5; border-radius:50%; animation: spin 1s linear infinite; margin:0 auto;">
+        </div>
+        <p style="color:#999; margin-top:10px;">Loading form...</p>
+      </div>
+    </form>
+  </div>
+
+  <style>
+    @keyframes spin {
+      0% {
+        transform: rotate(0deg);
+      }
+
+      100% {
+        transform: rotate(360deg);
+      }
+    }
+  </style>
+
+  <script>
+    let formSchema = null;
+
+    document.addEventListener('DOMContentLoaded', async () => {
+      try {
+        const response = await fetch(`/get-form?t=${Date.now()}`);
+        if (!response.ok) throw new Error('No form found');
+        formSchema = await response.json();
+        renderForm(formSchema);
+      } catch (error) {
+        document.getElementById('dynamicForm').innerHTML = `
+          <div style="text-align:center; color:#6b7280; padding:20px;">
+            <p style="font-size:18px;">Form not found</p>
+            <p style="font-size:14px;">The form you are looking for does not exist or has been removed.</p>
+          </div>
+        `;
+      }
+    });
+
+    function renderForm(schema) {
+      const formDiv = document.getElementById('dynamicForm');
+      formDiv.innerHTML = '';
+
+      if (schema.settings) {
+        if (schema.settings.backgroundColor) {
+          document.body.style.backgroundColor = schema.settings.backgroundColor;
+          document.body.style.backgroundImage = 'none';
+        }
+
+        const card = document.querySelector('.render-card');
+        if (card) {
+          if (schema.settings.backgroundImage) {
+            card.style.backgroundImage = `url(${schema.settings.backgroundImage})`;
+            card.style.backgroundSize = schema.settings.backgroundSize || 'cover';
+            card.style.backgroundPosition = 'center';
+            card.style.backgroundRepeat = 'no-repeat';
+
+          }
+
+          if (schema.settings.cardColor) {
+            card.style.backgroundColor = schema.settings.cardColor;
+          }
+        }
+      }
+
+      if (!schema.fields || schema.fields.length === 0) {
+        formDiv.innerHTML = '<p style="color:#999; text-align:center;">This form has no fields.</p>';
+        return;
+      }
+
+      schema.fields.forEach((field, index) => {
+        const fieldWrapper = document.createElement('div');
+        fieldWrapper.style.marginBottom = '32px';
+
+        const style = field.style || {};
+        const baseStyle = `
+          color: ${style.color || '#1e293b'};
+          font-family: ${style.fontFamily || "'Inter', sans-serif"};
+          font-size: ${style.fontSize || '16px'};
+          font-weight: ${style.fontWeight || 'normal'};
+          font-style: ${style.fontStyle || 'normal'};
+          text-align: ${style.textAlign || 'left'};
+          background-color: ${style.backgroundColor || 'transparent'};
+          padding: ${style.padding || '0px'};
+          margin: ${style.margin || '0px'};
+          border-radius: ${style.borderRadius || '0px'};
+        `;
+
+        fieldWrapper.style.cssText += baseStyle;
+
+        let labelHtml = '';
+        if (field.type !== 'heading' && field.type !== 'richtext' && field.type !== 'recaptcha' && field.type !== 'section' && field.type !== 'spacer' && field.type !== 'video' && field.type !== 'audio') {
+          labelHtml = `<label style="display:block; margin-bottom:12px; font-weight:600; font-size:15px; color:#374151; text-align:inherit; font-family:inherit;">${field.label} ${field.required ? '<span style="color:#ef4444">*</span>' : ''}</label>`;
+        }
+
+        let inputHtml = '';
+
+        switch (field.type) {
+          case 'heading':
+            const tag = field.size || 'h2';
+            const hFontSize = (style.fontSize && style.fontSize !== '16px') ? style.fontSize : (tag === 'h1' ? '2.5rem' : tag === 'h2' ? '2rem' : tag === 'h3' ? '1.75rem' : '1.5rem');
+            inputHtml = `<${tag} style="margin:0; font-weight:${field.bold ? '700' : style.fontWeight || '700'}; font-style:${field.italic ? 'italic' : style.fontStyle || 'normal'}; color:inherit; font-family:inherit; text-align:inherit; font-size:${hFontSize}; line-height:1.2;">${field.label}</${tag}>`;
+            break;
+
+          case 'richtext':
+            const rtFontSize = style.fontSize && style.fontSize !== '16px' ? style.fontSize : '1.125rem';
+            inputHtml = `<div style="line-height:1.6; color:${style.color || '#475569'}; font-family:inherit; text-align:inherit; font-size:${rtFontSize};">${field.content || ''}</div>`;
+            break;
+
+          case 'text':
+          case 'email':
+          case 'number':
+          case 'date':
+          case 'time':
+            inputHtml = `<input type="${field.type}" name="${field.type}_${index}" placeholder="${field.placeholder || ''}" ${field.required ? 'required' : ''} style="color:inherit; font-family:inherit;">`;
+            break;
+
+          case 'textarea':
+            inputHtml = `<textarea name="textarea_${index}" placeholder="${field.placeholder || ''}" rows="4" ${field.required ? 'required' : ''} style="color:inherit; font-family:inherit;"></textarea>`;
+            break;
+
+          case 'name':
+            inputHtml = `
+               <div style="display:flex; gap:10px; flex-wrap:wrap;">
+                 <input type="text" name="name_first_${index}" placeholder="First Name" style="flex:1; min-width:150px; color:inherit; font-family:inherit;" ${field.required ? 'required' : ''}>
+                 <input type="text" name="name_last_${index}" placeholder="Last Name" style="flex:1; min-width:150px; color:inherit; font-family:inherit;" ${field.required ? 'required' : ''}>
+               </div>
+             `;
+            break;
+
+
+
+          case 'link':
+            inputHtml = `
+              <div class="link-input-wrapper" style="position:relative; width:100%;">
+                <span class="icon" style="position:absolute; left:14px; top:50%; transform:translateY(-50%); font-size:16px; color:#64748b; pointer-events:none;">🔗</span>
+                <input type="url" name="link_${index}" placeholder="${field.placeholder || 'https://'}" style="width:100%; padding:14px !important; padding-left:42px !important; border:1px solid #ddd; border-radius:6px; color:inherit; font-family:inherit;" ${field.required ? 'required' : ''}>
+              </div>
+            `;
+            break;
+
+          case 'scale':
+            inputHtml = `
+               <div class="scale-values" style="text-align:inherit;">
+                 ${Array.from({ length: 10 }, (_, i) => `<div class="scale-box" onclick="selectScale(this, ${index}, ${i + 1})">${i + 1}</div>`).join('')}
+               </div>
+               <input type="hidden" name="scale_${index}" ${field.required ? 'required' : ''}>
+             `;
+            break;
+
+          case 'star':
+            inputHtml = `
+               <div class="stars" onclick="handleStarClick(event, ${index})" style="text-align:inherit;">
+                 <span>☆</span><span>☆</span><span>☆</span><span>☆</span><span>☆</span>
+               </div>
+               <input type="hidden" name="star_${index}" ${field.required ? 'required' : ''}>
+             `;
+            break;
+
+          case 'address':
+            inputHtml = `
+                <div class="address-placeholder" style="color:inherit; font-family:inherit;" onclick="this.style.display='none'; this.nextElementSibling.style.display='block'">Tap to enter address</div>
+                <div class="address-block" style="display:none">
+                  <input type="text" name="addr_street_${index}" placeholder="Street Address" style="color:inherit; font-family:inherit;">
+                  <input type="text" name="addr_city_${index}" placeholder="City" style="color:inherit; font-family:inherit;">
+                  <div style="display:flex; gap:10px;">
+                    <input type="text" name="addr_state_${index}" placeholder="State" style="flex:1; color:inherit; font-family:inherit;">
+                    <input type="text" name="addr_zip_${index}" placeholder="Zip Code" style="flex:1; color:inherit; font-family:inherit;">
+                  </div>
+                  <input type="text" name="addr_country_${index}" placeholder="Country" style="color:inherit; font-family:inherit;">
+                </div>
+             `;
+            break;
+
+          case 'phone':
+            inputHtml = `
+              <input type="tel" name="${field.name || field.label}" 
+                class="phone-input" 
+                id="phone-${index}"
+                placeholder="${field.placeholder || 'Enter phone number'}" 
+                ${field.required ? 'required' : ''}
+                data-default-country="${field.defaultCountry || 'in'}"
+                data-show-country="${field.showCountry !== false}"
+                style="width:100%; padding:12px; border:1px solid #cbd5e1; border-radius:8px; font-size:15px;">
+            `;
+            break;
+
+          case 'recaptcha':
+            inputHtml = `
+               <div style="display:flex; justify-content:center; margin-bottom:15px;">
+                  <div class="g-recaptcha" data-sitekey="6LeIxAcTAAAAAJcZVRqyHh71UMIEGNQ_MXjiZKhI"></div>
+               </div>
+             `;
+            break;
+
+          case 'signature':
+            inputHtml = `
+              <div class="signature-wrapper" id="wrapper-sig-${index}">
+                 <div style="margin-bottom:8px; display:flex; gap:15px; font-size:14px;">
+                    <label style="cursor:pointer; display:flex; align-items:center; gap:6px;">
+                      <input type="radio" name="mode_sig_${index}" value="capture" checked onchange="toggleSigMainMode(${index}, 'capture')"> 
+                      Capture Signature
+                    </label>
+                    <label style="cursor:pointer; display:flex; align-items:center; gap:6px;">
+                      <input type="radio" name="mode_sig_${index}" value="path" onchange="toggleSigMainMode(${index}, 'path')"> 
+                      Provide Path/URL
+                    </label>
+                 </div>
+
+                 <!-- Capture Mode (Draw/Upload Image) -->
+                 <div id="container-sig-capture-${index}">
+                    <div class="signature-tabs" style="display:flex; gap:10px; margin-bottom:10px;">
+                      <button type="button" onclick="toggleSigDrawMode(${index}, 'draw')" class="btn-sig-mode active" id="btn-draw-${index}" style="padding:6px 12px; font-size:12px; border:1px solid #ddd; background:#f1f5f9; cursor:pointer; border-radius:4px;">Draw</button>
+                      <button type="button" onclick="toggleSigDrawMode(${index}, 'upload')" class="btn-sig-mode" id="btn-upload-${index}" style="padding:6px 12px; font-size:12px; border:1px solid #ddd; background:white; cursor:pointer; border-radius:4px;">Upload</button>
+                    </div>
+
+                    <div id="sig-draw-area-${index}">
+                       <canvas id="signature-pad-${index}" class="signature-pad-canvas"></canvas>
+                    </div>
+
+                    <div id="sig-upload-area-${index}" style="display:none; text-align:center; padding:20px; border:2px dashed #e2e8f0; border-radius:8px;">
+                       <input type="file" accept="image/*" onchange="handleSignatureUpload(this, ${index})" style="display:none;" id="sig-file-${index}">
+                       <label for="sig-file-${index}" style="cursor:pointer; display:block;">
+                          <div id="sig-preview-${index}" style="max-width:100%; max-height:150px; overflow:hidden; margin-bottom:10px;">
+                             <div style="font-size:24px; margin-bottom:5px;">📤</div>
+                             <div style="color:#64748b; font-size:14px;">Click to upload signature</div>
+                          </div>
+                       </label>
+                    </div>
+
+                    <div class="signature-actions">
+                      <button type="button" class="clear-signature" onclick="clearSignature(${index})">Clear</button>
+                    </div>
+                 </div>
+
+                 <!-- Path Mode -->
+                 <div id="container-sig-path-${index}" style="display:none;">
+                    <input type="text" id="input-sig-path-${index}" placeholder="Enter signature image URL/path..." style="color:inherit; font-family:inherit; width:100%; border:1px solid #cbd5e1; padding:10px; border-radius:6px;">
+                 </div>
+                 
+                 <input type="hidden" name="signature_${index}" id="signature-input-${index}" ${field.required ? 'data-required-orig="true"' : ''}>
+              </div>
+            `;
+            break;
+
+          case 'file':
+            inputHtml = `
+              <div class="file-toggle-wrapper" id="wrapper-file-${index}">
+                <div style="margin-bottom:8px; display:flex; gap:15px; font-size:14px;">
+                  <label style="cursor:pointer; display:flex; align-items:center; gap:6px;">
+                    <input type="radio" name="mode_file_${index}" value="upload" checked onchange="toggleFileMode(${index}, 'upload')"> 
+                    Upload File
+                  </label>
+                  <label style="cursor:pointer; display:flex; align-items:center; gap:6px;">
+                    <input type="radio" name="mode_file_${index}" value="path" onchange="toggleFileMode(${index}, 'path')"> 
+                    Provide Path/URL
+                  </label>
+                </div>
+                
+                <div id="container-upload-${index}">
+                  <input type="file" id="input-upload-${index}" ${field.required ? 'required' : ''} style="color:inherit; font-family:inherit; width:100%; border:1px solid #cbd5e1; padding:10px; border-radius:6px;">
+                </div>
+                
+                <div id="container-path-${index}" style="display:none;">
+                  <input type="text" id="input-path-${index}" placeholder="Enter file URL or local path..." style="color:inherit; font-family:inherit; width:100%; border:1px solid #cbd5e1; padding:10px; border-radius:6px;">
+                </div>
+              </div>
+            `;
+            break;
+
+          case 'section':
+            inputHtml = `
+              <div class="section-break-wrapper" style="border-bottom:${style.borderBottom || '1px solid #e2e8f0'}; margin-bottom:${style.marginBottom || '20px'};">
+                <div class="section-break-title" contenteditable="true" style="color:${style.color || 'inherit'}">${field.label}</div>
+                <div class="section-break-desc" contenteditable="true">${field.description || ''}</div>
+              </div>
+            `;
+            break;
+
+          case 'spacer':
+            inputHtml = `<div style="height:${field.height || '30px'};"></div>`;
+            break;
+
+          case 'image':
+            if (field.src) {
+              inputHtml = `<div style="text-align:${field.style.textAlign || 'left'};"><img src="${field.src}" style="max-width:100%; border-radius:8px;"></div>`;
+            } else {
+              // User upload image
+              inputHtml = `
+              <div class="file-toggle-wrapper" id="wrapper-image-${index}">
+                 <div style="margin-bottom:8px; display:flex; gap:15px; font-size:14px;">
+                    <label style="cursor:pointer; display:flex; align-items:center; gap:6px;">
+                      <input type="radio" name="mode_image_${index}" value="upload" checked onchange="toggleFileMode(${index}, 'upload', 'image')"> 
+                      Upload Image
+                    </label>
+                    <label style="cursor:pointer; display:flex; align-items:center; gap:6px;">
+                      <input type="radio" name="mode_image_${index}" value="path" onchange="toggleFileMode(${index}, 'path', 'image')"> 
+                      Provide Path/URL
+                    </label>
+                 </div>
+                 
+                 <div id="container-upload-${index}">
+                   <input type="file" accept="image/*" id="input-upload-${index}" ${field.required ? 'required' : ''} onchange="previewUploadedImage(this, ${index})" style="color:inherit; font-family:inherit; width:100%; border:1px solid #cbd5e1; padding:10px; border-radius:6px;">
+                 </div>
+                 
+                 <div id="container-path-${index}" style="display:none;">
+                   <input type="text" id="input-path-${index}" placeholder="Enter image URL..."
+                     oninput="previewImagePath(this, ${index})"
+                     style="color:inherit; font-family:inherit; width:100%; border:1px solid #cbd5e1; padding:10px; border-radius:6px;">
+                   <div id="path-preview-${index}" style="margin-top:10px; display:none;">
+                     <img id="path-preview-img-${index}" src="" alt="Image Preview"
+                       style="width:100%; border-radius:8px; border:1px solid #e2e8f0; box-shadow:0 2px 8px rgba(0,0,0,0.08);"
+                       onerror="this.parentElement.style.display='none'">
+                   </div>
+                 </div>
+                 
+                 <input type="hidden" name="image_${index}" data-type="file-field">
+              </div>
+               `;
+            }
+            break;
+
+          case 'video':
+            if (field.src) {
+              if (field.src.includes('youtube.com') || field.src.includes('youtu.be')) {
+                let embedUrl = field.src.replace("watch?v=", "embed/").replace("youtu.be/", "youtube.com/embed/");
+                inputHtml = `<div style="position:relative; padding-bottom:56.25%; height:0; overflow:hidden; border-radius:8px; box-shadow:0 4px 6px -1px rgba(0,0,0,0.1);"><iframe src="${embedUrl}" style="position:absolute; top:0; left:0; width:100%; height:100%; border:none;" allowfullscreen></iframe></div>`;
+              } else {
+                inputHtml = `<video src="${field.src}" controls style="width:100%; border-radius:8px; box-shadow:0 4px 6px -1px rgba(0,0,0,0.1);"></video>`;
+              }
+            } else {
+              // User upload video
+              inputHtml = `
+              <div class="file-toggle-wrapper" id="wrapper-video-${index}">
+                 <div style="margin-bottom:8px; display:flex; gap:15px; font-size:14px;">
+                    <label style="cursor:pointer; display:flex; align-items:center; gap:6px;">
+                      <input type="radio" name="mode_video_${index}" value="upload" checked onchange="toggleFileMode(${index}, 'upload', 'video')"> 
+                      Upload Video
+                    </label>
+                    <label style="cursor:pointer; display:flex; align-items:center; gap:6px;">
+                      <input type="radio" name="mode_video_${index}" value="path" onchange="toggleFileMode(${index}, 'path', 'video')"> 
+                      Provide Path/URL
+                    </label>
+                 </div>
+                 
+                 <div id="container-upload-${index}">
+                   <input type="file" accept="video/*" id="input-upload-${index}" ${field.required ? 'required' : ''} style="color:inherit; font-family:inherit; width:100%; border:1px solid #cbd5e1; padding:10px; border-radius:6px;">
+                 </div>
+                 
+                 <div id="container-path-${index}" style="display:none;">
+                   <input type="text" id="input-path-${index}" placeholder="Enter video URL..." style="color:inherit; font-family:inherit; width:100%; border:1px solid #cbd5e1; padding:10px; border-radius:6px;">
+                 </div>
+                 
+                 <input type="hidden" name="video_${index}" data-type="file-field">
+              </div>
+               `;
+            }
+            break;
+
+          case 'audio':
+            if (field.src) {
+              inputHtml = `<div style="background:#f1f5f9; padding:16px; border-radius:12px; display:flex; align-items:center; gap:16px;"><div style="width:40px; height:40px; background:white; border-radius:50%; display:flex; align-items:center; justify-content:center; box-shadow:0 1px 2px rgba(0,0,0,0.05);">🎵</div><audio src="${field.src}" controls style="width:100%; outline:none;"></audio></div>`;
+            } else {
+              // User upload audio
+              inputHtml = `
+              <div class="file-toggle-wrapper" id="wrapper-audio-${index}">
+                 <div style="margin-bottom:8px; display:flex; gap:15px; font-size:14px;">
+                    <label style="cursor:pointer; display:flex; align-items:center; gap:6px;">
+                      <input type="radio" name="mode_audio_${index}" value="upload" checked onchange="toggleFileMode(${index}, 'upload', 'audio')"> 
+                      Upload Audio
+                    </label>
+                    <label style="cursor:pointer; display:flex; align-items:center; gap:6px;">
+                      <input type="radio" name="mode_audio_${index}" value="path" onchange="toggleFileMode(${index}, 'path', 'audio')"> 
+                      Provide Path/URL
+                    </label>
+                 </div>
+                 
+                 <div id="container-upload-${index}">
+                   <input type="file" accept="audio/*" id="input-upload-${index}" ${field.required ? 'required' : ''} style="color:inherit; font-family:inherit; width:100%; border:1px solid #cbd5e1; padding:10px; border-radius:6px;">
+                 </div>
+                 
+                 <div id="container-path-${index}" style="display:none;">
+                   <input type="text" id="input-path-${index}" placeholder="Enter audio URL..." style="color:inherit; font-family:inherit; width:100%; border:1px solid #cbd5e1; padding:10px; border-radius:6px;">
+                 </div>
+                 
+                 <input type="hidden" name="audio_${index}" data-type="file-field">
+              </div>
+               `;
+            }
+            break;
+
+          case 'select':
+            inputHtml = `<select name="${field.name || field.label}" ${field.required ? 'required' : ''} style="width:100%; padding:12px; border:1px solid #cbd5e1; border-radius:8px; font-size:16px; background:white;">
+              <option value="">Select an option</option>
+              ${field.options.map(opt => `<option value="${opt}">${opt}</option>`).join("")}
+            </select>`;
+            break;
+
+          case 'radio':
+            const radioOptions = field.options || ['Option 1', 'Option 2', 'Option 3'];
+            inputHtml = `<div style="display:flex; flex-direction:column; gap:12px;">
+              ${radioOptions.map((opt, i) => `
+                <label style="display:flex; align-items:center; gap:10px; cursor:pointer; padding:10px; border:1px solid #e2e8f0; border-radius:8px; transition:all 0.2s;">
+                  <input type="radio" name="${field.name || field.label}" value="${opt}" ${field.required && i === 0 ? 'required' : ''} style="width:18px; height:18px; cursor:pointer;">
+                  <span style="font-size:15px;">${opt}</span>
+                </label>
+              `).join('')}
+            </div>`;
+            break;
+
+         case 'qos':
+case 'partition':
+case 'exclusive':
+  const dropdownOptions = field.options || [];
+  inputHtml = `
+  <select name="${field.type}_${index}" 
+    ${field.required ? 'required' : ''}
+    style="width:100%; padding:12px; border:1px solid #cbd5e1; border-radius:8px;">
+    <option value="">Select an option</option>
+    ${dropdownOptions.map(opt => `<option value="${opt}">${opt}</option>`).join('')}
+  </select>
+  `;
+  break;
+
+          case 'nodes':
+          case 'ntasks':
+          case 'ntasks_per_node':
+          case 'cpus_per_task':
+          case 'gpus':
+          case 'memory':
+            inputHtml = `
+            <input type="number" 
+              name="${field.type}_${index}" 
+              placeholder="${field.placeholder || ''}" 
+              min="1"
+              ${field.required ? 'required' : ''}
+              style="width:100%; padding:12px; border:1px solid #cbd5e1; border-radius:8px; font-size:16px;">
+            `;
+            break;
+
+          case 'walltime':
+          case 'checkpoint':
+            inputHtml = `
+            <div style="display:flex; gap:10px;">
+              <input type="number" id="hours_${index}" min="0" max="48"
+              placeholder="HH"
+              style="width:33%; padding:12px; border:1px solid #cbd5e1; border-radius:8px;">
+              <input type="number" id="minutes_${index}" min="0" max="59"
+              placeholder="MM"
+              style="width:33%; padding:12px; border:1px solid #cbd5e1; border-radius:8px;">
+              <input type="number" id="seconds_${index}" min="0" max="59"
+              placeholder="SS"
+              style="width:33%; padding:12px; border:1px solid #cbd5e1; border-radius:8px;">
+            </div>
+            <!-- Hidden combined value -->
+            <input type="hidden" name="${field.type}_${index}" id="${field.type}_${index}">
+            `;
+            break;
+
+          case 'jobname':
+          case 'account':
+          case 'dependency':
+          case 'output':
+          case 'error':
+          case 'command':
+          case 'email':
+          case 'env':
+          case 'array':
+          case 'nodelist':
+          case 'source':
+          case 'ulimit':
+          case 'constraint':
+          case 'cpu_bind':
+          case 'gpu_bind':
+          case 'numa':
+          case 'hint':
+            inputHtml = `
+            <input type="text" 
+              name="${field.type}_${index}"
+              placeholder="${field.placeholder || ''}"
+              ${field.required ? 'required' : ''}
+              style="width:100%; padding:12px; border:1px solid #cbd5e1; border-radius:8px; font-size:16px;">
+            `;
+            break;
+
+          case 'workdir':
+            inputHtml = `
+            <div style="display:flex; gap:10px; align-items:center;">
+              <input type="text" 
+                id="workdir_${index}"
+                name="${field.type}_${index}"
+                placeholder="${field.placeholder || '/scratch/user/job1'}"
+                ${field.required ? 'required' : ''}
+                style="flex:1; padding:12px; border:1px solid #cbd5e1; border-radius:8px; font-size:16px;">
+              <button type="button" onclick="openDirBrowser('${index}')" 
+                style="padding:12px 16px; background:#4f46e5; color:white; border:none; border-radius:8px; cursor:pointer; font-size:14px; white-space:nowrap;">
+                Browse Cluster
+              </button>
+            </div>
+            `;
+            break;
+
+          case 'modules':
+            inputHtml = `
+            <input type="text" id="modules_${index}" name="modules_${index}"
+              placeholder="e.g. gcc/10.2.0 openmpi/4.0.5"
+              ${field.required ? 'required' : ''}
+              style="width:100%; padding:12px; border:1px solid #cbd5e1; border-radius:8px; font-size:16px;">
+            `;
+            break;
+
+          case 'memory':
+            inputHtml = `
+          <input type="number"
+          name="${field.type}_${index}"
+          placeholder="${field.placeholder || 'e.g. 128'}"
+          min="1"
+          ${field.required ? 'required' : ''}
+          style="width:100%; padding:12px; border:1px solid #cbd5e1; border-radius:8px; font-size:16px;">
+          `;
+            break;
+
+          case 'checkbox':
+            const checkboxOptions = field.options || ['Option 1', 'Option 2', 'Option 3'];
+            inputHtml = `<div style="display:flex; flex-direction:column; gap:12px;">
+              ${checkboxOptions.map((opt, i) => `
+                <label style="display:flex; align-items:center; gap:10px; cursor:pointer; padding:10px; border:1px solid #e2e8f0; border-radius:8px; transition:all 0.2s;">
+                  <input type="checkbox" name="${field.name || field.label}[]" value="${opt}" style="width:18px; height:18px; cursor:pointer;">
+                  <span style="font-size:15px;">${opt}</span>
+                </label>
+              `).join('')}
+            </div>`;
+            break;
+
+          case 'system':
+            inputHtml = `<select name="${field.type}_${index}" ${field.required ? 'required' : ''} style="width:100%; padding:12px; border:1px solid #cbd5e1; border-radius:8px; font-size:16px; background:white;">
+              <option value="">Select an option</option>
+              ${field.options.map(opt => `<option value="${opt}">${opt}</option>`).join("")}
+            </select>`;
+            break;
+
+          case 'application':
+            inputHtml = `<select id="applicationSelect" name="application" ${field.required ? 'required' : ''} style="width:100%; padding:12px; border:1px solid #cbd5e1; border-radius:8px; font-size:16px; background:white;">
+              <option value="">Select Application</option>
+
+              <optgroup label="Bioinformatics">
+                <option value="MUMmer">MUMmer</option>
+                <option value="HMMER">HMMER</option>
+              </optgroup>
+
+              <optgroup label="Molecular Dynamics">
+                <option value="GROMACS">GROMACS</option>
+                <option value="LAMMPS">LAMMPS</option>
+                <option value="NAMD">NAMD</option>
+              </optgroup>
+
+              <optgroup label="CFD">
+                <option value="OpenFOAM">OpenFOAM</option>
+              </optgroup>
+
+              <optgroup label="Weather">
+                <option value="WRF-ARW">WRF-ARW</option>
+              </optgroup>
+            </select>`;
+            break;
+
+          case 'script_block':
+            inputHtml = `<textarea name="script_block" rows="8" placeholder="${field.placeholder || 'Enter multi-line script block...'}" ${field.required ? 'required' : ''} style="width:100%; padding:12px; border:1px solid #cbd5e1; border-radius:8px; font-family: monospace; resize: vertical;"></textarea>`;
+            break;
+
+          default:
+            inputHtml = `<div style="color:red; font-size:12px;">Unknown field type: ${field.type}</div>`;
+        }
+
+        fieldWrapper.innerHTML = labelHtml + inputHtml;
+        formDiv.appendChild(fieldWrapper);
+
+      });
+
+      // Dynamic Fields Container
+      const dynamicFieldsDiv = document.createElement('div');
+      dynamicFieldsDiv.id = 'dynamicFields';
+      dynamicFieldsDiv.style.marginTop = '32px';
+      formDiv.appendChild(dynamicFieldsDiv);
+
+      // Generate Script Button
+      const submitBtn = document.createElement('button');
+      submitBtn.type = 'submit';
+      submitBtn.className = 'btn-primary';
+      submitBtn.classList.add('btn-primary');
+      submitBtn.style.cssText = `
+        width: 100%;
+        margin-top: 40px;
+        padding: 16px;
+        font-size: 16px;
+        font-weight: 600;
+        border-radius: 8px;
+        transition: all 0.3s ease;
+      `;
+      submitBtn.innerText = 'Generate Script';
+      formDiv.appendChild(submitBtn);
+
+
+      // GPU visibility logic: show gpus only for GPU partitions
+      setTimeout(() => {
+        const partitionField = document.querySelector('[name^="partition_"]');
+        const gpuFieldWrapper = document.querySelector('[name^="gpus_"]')?.closest('div');
+
+        if (partitionField && gpuFieldWrapper) {
+          const toggleGPU = () => {
+            if (partitionField.value === 'gpu' || partitionField.value === 'gpuready') {
+              gpuFieldWrapper.style.display = 'block';
+            } else {
+              gpuFieldWrapper.style.display = 'none';
+            }
+          };
+          partitionField.addEventListener('change', toggleGPU);
+          toggleGPU();
+        }
+
+        // auto-calc ntasks from nodes * ntasks_per_node
+        const nodesField = document.querySelector('[name^="nodes_"]');
+        const tpnField = document.querySelector('[name^="ntasks_per_node_"]');
+        const ntasksField = document.querySelector('[name^="ntasks_"]');
+        if (nodesField && tpnField && ntasksField) {
+          const updateTasks = () => {
+            const nodesVal = Number(nodesField.value);
+            const tpnVal = Number(tpnField.value);
+            if (!isNaN(nodesVal) && !isNaN(tpnVal)) {
+              ntasksField.value = nodesVal * tpnVal;
+            }
+          };
+          nodesField.addEventListener('input', updateTasks);
+          tpnField.addEventListener('input', updateTasks);
+          updateTasks();
+        }
+      }, 100);
+
+      initPhones();
+      initSignatures();
+
+      document.getElementById('dynamicForm').addEventListener('submit', handleGenerateScript);
+
+      // Dynamic Field Generator
+      const applicationSelect = document.getElementById('applicationSelect');
+      if (applicationSelect) {
+        applicationSelect.addEventListener('change', function() {
+          const app = this.value;
+          const container = document.getElementById('dynamicFields');
+
+          container.innerHTML = ''; // clear old fields
+
+          if (!APP_CONFIG[app]) return;
+
+          APP_CONFIG[app].fields.forEach((field, appIndex) => {
+            const div = document.createElement('div');
+            div.style.marginBottom = '32px';
+
+            let inputHTML = '';
+
+            if (field.type === 'file') {
+              inputHTML = `<input type="file" name="${field.name}" required style="width:100%; padding:12px; border:1px solid #cbd5e1; border-radius:8px; font-size:16px;">`;
+            } else if (field.name === 'input_file') {
+              inputHTML = `
+                <div style="display:flex; gap:10px; align-items:center;">
+                  <input type="text" 
+                    id="input_file_${appIndex}" 
+                    name="${field.name}" 
+                    placeholder="${field.placeholder || '/path/to/input/file'}" 
+                    required 
+                    style="flex:1; padding:12px; border:1px solid #cbd5e1; border-radius:8px; font-size:16px;">
+                  <button type="button" onclick="openFileBrowser('${appIndex}')" 
+                    style="padding:12px 16px; background:#4f46e5; color:white; border:none; border-radius:8px; cursor:pointer; font-size:14px; white-space:nowrap;">
+                    Browse Files
+                  </button>
+                </div>
+              `;
+            } else {
+              inputHTML = `<input type="${field.type}" name="${field.name}" placeholder="${field.placeholder || ''}" required style="width:100%; padding:12px; border:1px solid #cbd5e1; border-radius:8px; font-size:16px;">`;
+            }
+
+            div.innerHTML = `
+              <label style="display:block; margin-bottom:12px; font-weight:600; font-size:15px; color:#374151;">${field.label} <span style="color:#ef4444">*</span></label>
+              ${inputHTML}
+            `;
+
+            container.appendChild(div);
+          });
+        });
+      }
+    }
+
+    // Application-specific field configuration provided by shared app-config.js
+    const APP_CONFIG = window.APP_CONFIG || {};
+
+    // Toggle File Input Mode
+    window.toggleFileMode = function (index, mode) {
+      const uploadDiv = document.getElementById(`container-upload-${index}`);
+      const pathDiv = document.getElementById(`container-path-${index}`);
+      const uploadInput = document.getElementById(`input-upload-${index}`);
+      const pathInput = document.getElementById(`input-path-${index}`);
+
+      if (mode === 'upload') {
+        uploadDiv.style.display = 'block';
+        pathDiv.style.display = 'none';
+
+        // Restore required if it was required
+        if (uploadInput.dataset.required === 'true') {
+          uploadInput.required = true;
+        }
+        pathInput.required = false;
+      } else {
+        uploadDiv.style.display = 'none';
+        pathDiv.style.display = 'block';
+
+        // Save required state
+        if (uploadInput.required) {
+          uploadInput.dataset.required = 'true';
+          uploadInput.required = false;
+          pathInput.required = true;
+        } else if (uploadInput.dataset.required === 'true') {
+          pathInput.required = true;
+        } else {
+          pathInput.required = false;
+        }
+      }
+    };
+
+    // Live image preview when user types/pastes a URL in path mode (render form)
+
+    window.previewImagePath = function (input, index) {
+
+      var url = input.value.trim();
+
+      var previewDiv = document.getElementById('path-preview-' + index);
+
+      var previewImg = document.getElementById('path-preview-img-' + index);
+
+      var hiddenInput = document.querySelector('input[name="image_' + index + '"]');
+
+
+
+      if (!previewDiv || !previewImg) return;
+
+
+
+      if (url) {
+
+        previewImg.src = url;
+
+        previewDiv.style.display = 'block';
+
+        if (hiddenInput) hiddenInput.value = url;
+
+        previewImg.onerror = function () {
+
+          previewDiv.style.display = 'none';
+
+          if (hiddenInput) hiddenInput.value = '';
+
+        };
+
+      } else {
+
+        previewDiv.style.display = 'none';
+
+        previewImg.src = '';
+
+        if (hiddenInput) hiddenInput.value = '';
+
+      }
+
+    };
+
+
+
+    // Image preview when user picks a file from upload input (render form)
+
+    window.previewUploadedImage = function (input, index) {
+
+      if (input.files && input.files[0]) {
+
+        var reader = new FileReader();
+
+        reader.onload = function (e) {
+
+          var previewDiv = document.getElementById('upload-preview-' + index);
+
+          if (!previewDiv) {
+
+            previewDiv = document.createElement('div');
+
+            previewDiv.id = 'upload-preview-' + index;
+
+            previewDiv.style.marginTop = '10px';
+
+            input.parentElement.appendChild(previewDiv);
+
+          }
+
+          previewDiv.innerHTML = '<img src="' + e.target.result + '" alt="Image Preview" style="width:100%; border-radius:8px; border:1px solid #e2e8f0; box-shadow:0 2px 8px rgba(0,0,0,0.08);">';
+
+        };
+
+        reader.readAsDataURL(input.files[0]);
+
+      }
+
+    };
+
+
+
+    const signaturePads = {};
+    const itiInstances = {};
+
+    function initSignatures() {
+      document.querySelectorAll('.signature-pad-canvas').forEach(canvas => {
+        const index = canvas.id.split('-').pop();
+        const ratio = Math.max(window.devicePixelRatio || 1, 1);
+        canvas.width = canvas.offsetWidth * ratio;
+        canvas.height = canvas.offsetHeight * ratio;
+        canvas.getContext("2d").scale(ratio, ratio);
+
+        signaturePads[index] = new SignaturePad(canvas, {
+          backgroundColor: 'rgb(255, 255, 255)',
+          penColor: 'rgb(30, 41, 59)'
+        });
+
+        signaturePads[index].onBegin = () => {
+          canvas.parentElement.classList.add('drawing');
+        };
+      });
+    }
+
+    function clearSignature(index) {
+      if (signaturePads[index]) {
+        signaturePads[index].clear();
+      }
+      // Clear Upload
+      const fileInput = document.getElementById(`sig-file-${index}`);
+      if (fileInput) fileInput.value = '';
+      const preview = document.getElementById(`sig-preview-${index}`);
+      if (preview) {
+        preview.innerHTML = `<div style="font-size:24px; margin-bottom:5px;">📤</div><div style="color:#64748b; font-size:14px;">Click to upload signature</div>`;
+      }
+
+      document.getElementById(`signature-input-${index}`).value = '';
+      if (document.getElementById(`signature-pad-${index}`)) {
+        document.getElementById(`signature-pad-${index}`).parentElement.classList.remove('drawing');
+      }
+    }
+    function closePopup() {
+      document.getElementById("jobPopup").style.display = "none";
+    }
+
+    function toggleSigMainMode(index, mode) {
+      const captureDiv = document.getElementById(`container-sig-capture-${index}`);
+      const pathDiv = document.getElementById(`container-sig-path-${index}`);
+      const hiddenInput = document.getElementById(`signature-input-${index}`);
+
+      if (mode === 'capture') {
+        captureDiv.style.display = 'block';
+        pathDiv.style.display = 'none';
+
+        if (hiddenInput.dataset.requiredOrig === 'true') {
+
+        }
+      } else {
+        captureDiv.style.display = 'none';
+        pathDiv.style.display = 'block';
+      }
+    }
+
+    function toggleSigDrawMode(index, mode) {
+      document.getElementById(`btn-draw-${index}`).classList.toggle('active', mode === 'draw');
+      document.getElementById(`btn-upload-${index}`).classList.toggle('active', mode === 'upload');
+
+      document.getElementById(`btn-draw-${index}`).style.background = mode === 'draw' ? '#f1f5f9' : 'white';
+      document.getElementById(`btn-upload-${index}`).style.background = mode === 'upload' ? '#f1f5f9' : 'white';
+
+      document.getElementById(`sig-draw-area-${index}`).style.display = mode === 'draw' ? 'block' : 'none';
+      document.getElementById(`sig-upload-area-${index}`).style.display = mode === 'upload' ? 'block' : 'none';
+    }
+
+    function handleSignatureUpload(input, index) {
+      if (input.files && input.files[0]) {
+        const reader = new FileReader();
+        reader.onload = function (e) {
+          const preview = document.getElementById(`sig-preview-${index}`);
+          preview.innerHTML = `<img src="${e.target.result}" style="max-width:100%; max-height:150px;">`;
+
+
+          document.getElementById(`signature-input-${index}`).value = e.target.result;
+        }
+        reader.readAsDataURL(input.files[0]);
+      }
+    }
+
+
+    window.selectScale = function (el, index, val) {
+      el.parentElement.querySelectorAll('.scale-box').forEach(b => b.classList.remove('active'));
+      el.classList.add('active');
+      const input = document.querySelector(`input[name="scale_${index}"]`);
+      if (input) input.value = val;
+    };
+
+    window.handleStarClick = function (e, index) {
+      if (e.target.tagName !== 'SPAN') return;
+      const spans = e.currentTarget.querySelectorAll('span');
+      const clickedIndex = Array.from(spans).indexOf(e.target);
+      spans.forEach((s, i) => s.innerText = i <= clickedIndex ? '★' : '☆');
+      const input = document.querySelector(`input[name="star_${index}"]`);
+      if (input) input.value = clickedIndex + 1;
+    };
+
+    function initPhones() {
+      document.querySelectorAll('.phone-input').forEach(el => {
+        if (window.intlTelInput) {
+          const defaultCountry = el.dataset.defaultCountry || 'auto';
+          const showCountry = el.dataset.showCountry !== 'false';
+
+          const options = {
+            initialCountry: defaultCountry,
+            separateDialCode: true,
+            allowDropdown: showCountry,
+            nationalMode: false,
+            utilsScript: "https://cdnjs.cloudflare.com/ajax/libs/intl-tel-input/17.0.19/js/utils.js"
+          };
+
+          if (defaultCountry === 'auto') {
+            options.geoIpLookup = function (callback) {
+              fetch("https://ipapi.co/json")
+                .then(res => res.json())
+                .then(data => callback(data.country_code))
+                .catch(() => callback("in"));
+            };
+          }
+
+          const iti = window.intlTelInput(el, options);
+          itiInstances[el.name || el.id] = iti;
+        }
+      });
+    }
+
+    function showValidationMessage(text) {
+      const warning = document.getElementById('validationWarning');
+      warning.innerText = text;
+      warning.style.display = text ? 'block' : 'none';
+    }
+
+    function validateSubmissionData(data) {
+      const warnings = [];
+      const hasApplicationField = Boolean(document.getElementById('applicationSelect') || document.querySelector('[name="application"]'));
+      const application = data.application;
+
+      if (hasApplicationField && !application) {
+        warnings.push('Please select an application before generating the script.');
+      }
+
+      const appConfig = window.APP_CONFIG ? window.APP_CONFIG[application] : null;
+      if (application && appConfig && Array.isArray(appConfig.fields)) {
+        appConfig.fields.forEach(field => {
+          const key = Object.keys(data).find(k => k.startsWith(field.name));
+          if (!key || !data[key]) {
+            if (['input_file', 'workdir', 'hmm_file', 'fasta_file'].includes(field.name)) {
+              warnings.push(`The field "${field.label}" is required for ${application}.`);
+            }
+          }
+        });
+      }
+
+      if (!data.jobname && (application || !hasApplicationField)) {
+        warnings.push('A job name is recommended.');
+      }
+      return warnings;
+    }
+
+    async function handleGenerateScript(e) {
+      e.preventDefault();
+
+      // Sync signatures
+      Object.keys(signaturePads).forEach(index => {
+        if (!signaturePads[index].isEmpty()) {
+          document.getElementById(`signature-input-${index}`).value = signaturePads[index].toDataURL();
+        }
+      });
+
+      const btn = e.target.querySelector('button[type="submit"]');
+
+      const originalText = btn.innerText;
+      btn.innerText = 'Generating...';
+      btn.disabled = true;
+
+      try {
+        const formData = new FormData(e.target);
+        const data = Object.fromEntries(formData);
+
+        // Add application value
+        const applicationSelect = document.getElementById('applicationSelect');
+        if (applicationSelect) {
+          data.application = applicationSelect.value;
+        }
+
+        Object.keys(itiInstances).forEach(name => {
+          if (itiInstances[name]) {
+            data[name] = itiInstances[name].getNumber();
+          }
+        });
+        const fileWrappers = document.querySelectorAll('.file-toggle-wrapper');
+        for (const wrapper of fileWrappers) {
+          const idParts = wrapper.id.split('-');
+          const index = idParts.pop();
+          const type = idParts[1];
+
+
+          const modeEl = document.querySelector(`input[name="mode_${type}_${index}"]:checked`);
+          const mode = modeEl ? modeEl.value : 'upload';
+
+          if (mode === 'upload') {
+            const fileIn = document.getElementById(`input-upload-${index}`);
+            if (fileIn && fileIn.files.length > 0) {
+
+              const uploadForm = new FormData();
+              uploadForm.append('file', fileIn.files[0]);
+
+              const upRes = await fetch('/upload', { method: 'POST', body: uploadForm });
+              if (!upRes.ok) throw new Error(`${type} upload failed`);
+              const upData = await upRes.json();
+              data[`${type}_${index}`] = upData.url;
+            } else {
+              data[`${type}_${index}`] = "";
+            }
+          } else {
+            const pathIn = document.getElementById(`input-path-${index}`);
+            data[`${type}_${index}`] = pathIn ? pathIn.value : "";
+          }
+          delete data[`mode_${type}_${index}`];
+        }
+
+        const sigWrappers = document.querySelectorAll('.signature-wrapper');
+        for (const wrapper of sigWrappers) {
+          const index = wrapper.id.split('-').pop();
+          const modeEl = document.querySelector(`input[name="mode_sig_${index}"]:checked`);
+          const mode = modeEl ? modeEl.value : 'capture';
+
+          if (mode === 'path') {
+            const pathIn = document.getElementById(`input-sig-path-${index}`);
+            data[`signature_${index}`] = pathIn ? pathIn.value : "";
+          } else {
+            const hiddenVal = document.getElementById(`signature-input-${index}`).value;
+            data[`signature_${index}`] = hiddenVal;
+          }
+          delete data[`mode_sig_${index}`];
+        }
+
+        // Store form data for final submission
+        window.lastFormData = data;
+
+        const res = await fetch('/download-script', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(data)
+        });
+
+        if (res.ok) {
+          const script = await res.text();
+          window.lastSubmissionData = script;
+
+          document.getElementById("generatedScript").value = script;
+          document.getElementById('dynamicForm').style.display = 'none';
+          document.getElementById('successMessage').style.display = 'block';
+          window.scrollTo(0, 0);
+        }
+        else {
+          alert('Failed to generate script');
+        }
+      } catch (err) {
+        console.error(err);
+        alert('Error: ' + err.message);
+      } finally {
+        btn.innerText = originalText;
+        btn.disabled = false;
+      }
+    }
+
+    async function finalSubmit() {
+      if (!window.lastFormData) return;
+      const btn = document.getElementById('finalSubmitBtn');
+      const originalText = btn.innerText;
+      btn.innerText = 'Submitting...';
+      btn.disabled = true;
+      try {
+        const res = await fetch('/submit', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(window.lastFormData)
+        });
+        if (res.ok) {
+          const result = await res.json();
+          document.getElementById('successTitle').innerText = 'Thank You!';
+          document.getElementById('successDesc').innerText = 'Your submission has been received successfully.';
+          document.getElementById('successIcon').innerText = '🎉';
+          const finalBtn = document.getElementById('finalSubmitBtn');
+          finalBtn.innerText = 'Submitted ✓';
+          finalBtn.disabled = true;
+          finalBtn.style.background = '#059669';
+          document.getElementById('submitAnotherBtn').style.display = 'inline-block';
+          // ✅ SHOW POPUP WITH JOB ID
+          document.getElementById("jobIdText").innerText = "Job ID: " + result.job_id;
+          document.getElementById("jobPopup").style.display = "block";
+        } else {
+          alert('Submission failed');
+        }
+      } catch (err) {
+        console.error(err);
+        alert('Error submitting: ' + err.message);
+      } finally {
+        btn.innerText = originalText;
+        btn.disabled = false;
+      }
+    }
+
+    document.getElementById("finalSubmitBtn").addEventListener("click", finalSubmit);
+    // Download Script Button
+    document.getElementById("downloadScriptBtn").addEventListener("click", function () {
+      if (!window.lastSubmissionData) {
+        alert("No script available to download.");
+        return;
+      }
+
+      //const blob = new Blob([window.lastSubmissionData], { type: "text/plain" });
+      const editedScript = document.getElementById("generatedScript").value;
+      const blob = new Blob([editedScript], { type: "text/plain" });
+      const url = window.URL.createObjectURL(blob);
+
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = "generated_script.sh";
+
+      document.body.appendChild(a);
+      a.click();
+
+      document.body.removeChild(a);
+      window.URL.revokeObjectURL(url);
+    });
+
+    document.getElementById('dynamicForm').addEventListener('submit', function (e) {
+      document.querySelectorAll('[id^="walltime_"], [id^="checkpoint_"]').forEach(hiddenInput => {
+        const idParts = hiddenInput.id.split("_");
+        const type = idParts[0];
+        const index = idParts[1];
+        const h = document.getElementById(`hours_${index}`)?.value || "0";
+        const m = document.getElementById(`minutes_${index}`)?.value || "0";
+        const s = document.getElementById(`seconds_${index}`)?.value || "0";
+        // Pad values
+        const hh = h.toString().padStart(2, '0');
+        const mm = m.toString().padStart(2, '0');
+        const ss = s.toString().padStart(2, '0');
+        hiddenInput.value = `${hh}:${mm}:${ss}`;
+      });
+    });
+
+    // Directory Browser Functions
+    let currentFieldIndex = null;
+    let currentFileFieldIndex = null;
+
+    function openFileBrowser(index) {
+      currentFileFieldIndex = index;
+      document.getElementById("dirBrowser").style.display = "block";
+      loadDirectories("");
+    }
+
+    function closeDirBrowser() {
+      document.getElementById("dirBrowser").style.display = "none";
+      currentFieldIndex = null;
+      currentFileFieldIndex = null;
+    }
+
+    function loadDirectories(path) {
+      fetch(`/list-dir?path=${encodeURIComponent(path)}`)
+        .then(res => res.json())
+        .then(data => {
+          const container = document.getElementById("dirList");
+          container.innerHTML = "";
+
+          // Show current path
+          const header = document.createElement("div");
+          const modeText = currentFileFieldIndex !== null ? "Select File" : "Select Directory";
+          header.innerHTML = `<b>${modeText} - Path:</b> ${data.current_path}`;
+          header.style.marginBottom = "10px";
+          container.appendChild(header);
+
+          // Back button
+          if (path && path !== "root") {
+            const backBtn = document.createElement("button");
+            backBtn.innerText = "⬅ Back";
+            backBtn.onclick = () => {
+              const parent = path.substring(0, path.lastIndexOf('/')) || "";
+              loadDirectories(parent);
+            };
+            backBtn.style.cssText = "padding:8px 12px; margin-bottom:10px; background:#f1f5f9; border:1px solid #ddd; border-radius:4px; cursor:pointer;";
+            container.appendChild(backBtn);
+          }
+
+          // List directories and files
+          data.items.forEach(item => {
+            const div = document.createElement("div");
+            div.style.cssText = "cursor:pointer; padding:8px; margin:2px 0; border:1px solid #e2e8f0; border-radius:4px; display:flex; justify-content:space-between; align-items:center;";
+
+            const nameSpan = document.createElement("span");
+            if (item.is_dir) {
+              nameSpan.innerText = "📁 " + item.name;
+            } else {
+              nameSpan.innerText = "📄 " + item.name;
+            }
+            div.appendChild(nameSpan);
+
+            // Select button
+            const selectBtn = document.createElement("button");
+            if (currentFileFieldIndex !== null) {
+              // File selection mode
+              if (item.is_dir) {
+                selectBtn.innerText = "Open";
+                selectBtn.onclick = (e) => {
+                  e.stopPropagation();
+                  loadDirectories(item.path);
+                };
+              } else {
+                selectBtn.innerText = "Select";
+                selectBtn.onclick = (e) => {
+                  e.stopPropagation();
+                  const inputFileField = document.getElementById(`input_file_${currentFileFieldIndex}`);
+                  if (inputFileField) {
+                    inputFileField.value = item.path;
+                  }
+                  closeDirBrowser();
+                };
+              }
+            } else {
+              // Directory selection mode (for workdir)
+              selectBtn.innerText = "Select";
+              selectBtn.onclick = (e) => {
+                e.stopPropagation();
+                const workdirInput = document.getElementById(`workdir_${currentFieldIndex}`);
+                if (workdirInput) {
+                  workdirInput.value = item.path || item.name;
+                }
+                closeDirBrowser();
+              };
+            }
+            selectBtn.style.cssText = "padding:4px 8px; background:#4f46e5; color:white; border:none; border-radius:4px; cursor:pointer;";
+            div.appendChild(selectBtn);
+
+            // Directory navigation
+            if (item.is_dir) {
+              div.onclick = () => {
+                if (item.path) {
+                  loadDirectories(item.path);
+                } else {
+                  loadDirectories(item.name); // root paths
+                }
+              };
+            }
+
+            container.appendChild(div);
+          });
+        })
+        .catch(err => {
+          console.error("Error loading directories:", err);
+          document.getElementById("dirList").innerHTML = "<p style='color:red;'>Error loading directories</p>";
+        });
+    }
+
+
+  </script>
+  <!-- Directory Browser Popup -->
+  <div id="dirBrowser" style="display:none; position:fixed; top:10%; left:50%; transform:translateX(-50%);
+  background:white; padding:20px; width:400px; max-height:400px; overflow:auto; border-radius:10px; z-index:9999;">
+    <h3>Select Directory</h3>
+    <div id="dirList"></div>
+    <button onclick="closeDirBrowser()">Close</button>
+  </div>
+</body>
+
+</html>

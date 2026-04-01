@@ -1,0 +1,6 @@
+data save in mysql 
+
+setup_database.sql → defines DB structure
+init_db.py → creates DB & tables
+app.py → Flask backend (save schema, submit form)
+check_db.py → verify stored data

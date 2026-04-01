@@ -1,0 +1,11 @@
+.venv/
+venv/
+__pycache__/
+*.pyc
+.env
+instance/
+*.db
+saved_form.json
+templates.json
+scripts/
+static/uploads/
