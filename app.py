@@ -1,103 +1,220 @@
-import pymysql
-pymysql.install_as_MySQLdb()
-
-import json
 import os
 import io
 import csv
+import json
 import uuid
 import getpass
-
-from werkzeug.utils import secure_filename
-from flask import Flask, request, jsonify, render_template, make_response
-from flask_mysqldb import MySQL
-
 import subprocess
 import random
+import traceback
+import tempfile
+import paramiko
+from paramiko import SSHClient
+from scp import SCPClient
+from datetime import datetime
+
+try:
+    import pam
+except ImportError:
+    pam = None
+
+try:
+    import ldap3
+except ImportError:
+    ldap3 = None
+
+import pymysql
+pymysql.install_as_MySQLdb()
+
+from functools import wraps
+from werkzeug.security import generate_password_hash, check_password_hash
+from werkzeug.utils import secure_filename
+from flask import Flask, request, jsonify, render_template, make_response, redirect, url_for, session
+from flask_mysqldb import MySQL
 
 app = Flask(__name__)
+app.secret_key = os.getenv('SECRET_KEY', 'dev-secret-key-change-me')
+AUTH_MODE = os.getenv('AUTH_MODE', 'local').lower()
 
 # ================= CONFIG =================
 
-app.config['MYSQL_HOST'] = 'localhost'
-app.config['MYSQL_USER'] = 'root'
-app.config['MYSQL_PASSWORD'] = 'root'
-app.config['MYSQL_DB'] = 'form_builder'
+app.config['MYSQL_HOST'] = os.getenv('MYSQL_HOST', 'localhost')
+app.config['MYSQL_USER'] = os.getenv('MYSQL_USER', 'root')
+app.config['MYSQL_PASSWORD'] = os.getenv('MYSQL_PASSWORD', 'root')
+app.config['MYSQL_DB'] = os.getenv('MYSQL_DB', 'form_builder')
 app.config['MYSQL_CURSORCLASS'] = 'DictCursor'
+app.config['UPLOAD_FOLDER'] = 'static/uploads'
 
-UPLOAD_FOLDER = 'static/uploads'
+UPLOAD_FOLDER = app.config['UPLOAD_FOLDER']
 SCRIPT_FOLDER = 'scripts'
-FORM_SCHEMA_FILE = 'saved_form.json'
-TEMPLATE_FILE = 'templates.json'
 
-app.config['UPLOAD_FOLDER'] = UPLOAD_FOLDER
+# SSH Configuration for HPC connection
+SSH_HOST = os.getenv('SSH_HOST', 'localhost')
+SSH_PORT = int(os.getenv('SSH_PORT', 22))
+SSH_USER = os.getenv('SSH_USER', getpass.getuser())
+SSH_KEY_PATH = os.getenv('SSH_KEY_PATH', None)
+SSH_PASSWORD = os.getenv('SSH_PASSWORD', None)
 
 os.makedirs(UPLOAD_FOLDER, exist_ok=True)
 os.makedirs(SCRIPT_FOLDER, exist_ok=True)
 
 mysql = MySQL(app)
 
-current_form_schema = {}
-templates_cache = []
+
+def login_required(view):
+    @wraps(view)
+    def wrapped_view(*args, **kwargs):
+        if 'username' not in session:
+            return redirect(url_for('login'))
+        return view(*args, **kwargs)
+    return wrapped_view
 
 
-def load_saved_form():
-    global current_form_schema
-    if os.path.exists(FORM_SCHEMA_FILE):
-        try:
-            with open(FORM_SCHEMA_FILE, 'r', encoding='utf-8') as f:
-                current_form_schema = json.load(f)
-        except Exception as e:
-            print(f"[SAVE FORM] Failed to load saved form schema: {e}")
+def get_current_username():
+    return session.get('username') or os.getenv('USER') or os.getenv('USERNAME') or getpass.getuser()
 
 
-def persist_saved_form(schema):
-    try:
-        with open(FORM_SCHEMA_FILE, 'w', encoding='utf-8') as f:
-            json.dump(schema, f)
-    except Exception as e:
-        print(f"[SAVE FORM] Failed to persist form schema: {e}")
+def ldap_authenticate(username, password):
+    if not ldap3:
+        return False, 'LDAP support is not installed on this server.'
 
+    ldap_server = os.getenv('LDAP_SERVER', '').strip()
+    if not ldap_server:
+        return False, 'LDAP server is not configured.'
 
-def load_templates():
-    global templates_cache
-    if os.path.exists(TEMPLATE_FILE):
-        try:
-            with open(TEMPLATE_FILE, 'r', encoding='utf-8') as f:
-                templates_cache = json.load(f) or []
-                if not isinstance(templates_cache, list):
-                    templates_cache = []
-        except Exception as e:
-            print(f"[TEMPLATES] Failed to load templates: {e}")
-            templates_cache = []
+    use_ssl = os.getenv('LDAP_USE_SSL', 'false').strip().lower() in ('1', 'true', 'yes')
+    ldap_port = int(os.getenv('LDAP_PORT', '636' if use_ssl else '389'))
+    server = ldap3.Server(ldap_server, port=ldap_port, use_ssl=use_ssl, get_info=ldap3.ALL)
+
+    user_dn_format = os.getenv('LDAP_USER_DN_FORMAT', '').strip()
+    bind_dn = None
+
+    if user_dn_format:
+        bind_dn = user_dn_format.format(username=username)
     else:
-        templates_cache = []
+        search_base = os.getenv('LDAP_SEARCH_BASE', '').strip()
+        if not search_base:
+            return False, 'LDAP search base is not configured.'
 
+        if '@' in username:
+            search_filter = os.getenv('LDAP_SEARCH_FILTER', '(mail={username})').format(username=username)
+        else:
+            search_filter = os.getenv('LDAP_SEARCH_FILTER', '(uid={username})').format(username=username)
 
-def persist_templates(templates):
+        try:
+            search_conn = ldap3.Connection(server, auto_bind=True)
+            if not search_conn.search(search_base, search_filter, attributes=['dn']):
+                search_conn.unbind()
+                return False, 'LDAP user not found.'
+            if not search_conn.entries:
+                search_conn.unbind()
+                return False, 'LDAP user not found.'
+            bind_dn = str(search_conn.entries[0].entry_dn)
+            search_conn.unbind()
+        except Exception as e:
+            return False, f'LDAP search failed: {e}'
+
     try:
-        with open(TEMPLATE_FILE, 'w', encoding='utf-8') as f:
-            json.dump(templates, f, indent=2)
+        bind_conn = ldap3.Connection(server, user=bind_dn, password=password, auto_bind=True)
+        if bind_conn.bound:
+            bind_conn.unbind()
+            return True, bind_dn
+        return False, 'Invalid LDAP credentials.'
     except Exception as e:
-        print(f"[TEMPLATES] Failed to persist templates: {e}")
+        return False, str(e)
+
+
+def get_ssh_client():
+    """Create and return an SSH client connection to the HPC server."""
+    try:
+        client = SSHClient()
+        client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+        client.connect(
+            hostname=SSH_HOST,
+            port=SSH_PORT,
+            username=SSH_USER,
+            key_filename=SSH_KEY_PATH,
+            password=SSH_PASSWORD
+        )
+        return client
+    except Exception as e:
+        print(f"[SSH] Failed to connect: {e}")
+        return None
+
+
+def run_ssh_command(command, client=None):
+    """Run a command on the remote HPC server via SSH."""
+    close_client = False
+    if client is None:
+        client = get_ssh_client()
+        close_client = True
+
+    if not client:
+        return None, "SSH connection failed"
+
+    try:
+        stdin, stdout, stderr = client.exec_command(command)
+        output = stdout.read().decode('utf-8')
+        error = stderr.read().decode('utf-8')
+        return output, error
+    except Exception as e:
+        return None, str(e)
+    finally:
+        if close_client:
+            client.close()
+
+
+def upload_file_to_hpc(local_path, remote_path, client=None):
+    """Upload a file to the HPC server via SCP."""
+    close_client = False
+    if client is None:
+        client = get_ssh_client()
+        close_client = True
+
+    if not client:
+        return False, "SSH connection failed"
+
+    try:
+        with SCPClient(client.get_transport()) as scp:
+            scp.put(local_path, remote_path)
+        return True, None
+    except Exception as e:
+        return False, str(e)
+    finally:
+        if close_client:
+            client.close()
+
+
+def download_file_from_hpc(remote_path, local_path, client=None):
+    """Download a file from the HPC server via SCP."""
+    close_client = False
+    if client is None:
+        client = get_ssh_client()
+        close_client = True
+
+    if not client:
+        return False, "SSH connection failed"
+
+    try:
+        with SCPClient(client.get_transport()) as scp:
+            scp.get(remote_path, local_path)
+        return True, None
+    except Exception as e:
+        return False, str(e)
+    finally:
+        if close_client:
+            client.close()
 
 
 def get_slurm_partitions():
-    if os.name == 'nt':
-        return []
-
+    """Get SLURM partitions from the remote HPC server."""
     try:
-        result = subprocess.run(
-            ["sinfo", "-h", "-o", "%P"],
-            capture_output=True,
-            text=True,
-            check=False
-        )
-        if result.returncode != 0 or not result.stdout.strip():
+        output, error = run_ssh_command("sinfo -h -o '%P'")
+        if error or not output.strip():
             return []
 
         partitions = set()
-        for line in result.stdout.splitlines():
+        for line in output.splitlines():
             name = line.strip().replace('*', '').strip()
             if name:
                 partitions.add(name)
@@ -108,40 +225,27 @@ def get_slurm_partitions():
 
 
 def get_slurm_qos():
-    if os.name == 'nt':
-        return []
-
+    """Get SLURM QoS from the remote HPC server."""
     try:
-        result = subprocess.run(
-            ["sacctmgr", "show", "qos", "format=Name", "-n"],
-            capture_output=True,
-            text=True,
-            check=False
-        )
-        if result.returncode == 0 and result.stdout.strip():
-            qos = [line.strip() for line in result.stdout.splitlines() if line.strip()]
-            return sorted(set(qos))
-    except Exception:
-        pass
+        output, error = run_ssh_command("sacctmgr show qos format=Name -n")
+        if error:
+            # Try alternative command
+            output, error = run_ssh_command("scontrol show qos")
+            if error:
+                return []
 
-    try:
-        result = subprocess.run(
-            ["scontrol", "show", "qos"],
-            capture_output=True,
-            text=True,
-            check=False
-        )
-        if result.returncode == 0 and result.stdout.strip():
             qos = set()
-            for line in result.stdout.splitlines():
+            for line in output.splitlines():
                 for part in line.split():
                     if part.startswith("Name="):
                         qos.add(part.split("=", 1)[1])
             return sorted(qos)
+
+        qos = [line.strip() for line in output.splitlines() if line.strip()]
+        return sorted(set(qos))
     except Exception as e:
         print(f"[SLURM] Failed to query QoS: {e}")
-
-    return []
+        return []
 
 
 @app.route('/cluster-options', methods=['GET'])
@@ -155,138 +259,404 @@ def cluster_options():
 
 # ================= DATABASE SCHEMA HELPERS =================
 
+
 def get_current_username():
-    return os.getenv('USER') or os.getenv('USERNAME') or getpass.getuser()
+    return session.get('username') or os.getenv('USER') or os.getenv('USERNAME') or getpass.getuser()
 
 
 def ensure_db_schema():
     try:
         cur = mysql.connection.cursor()
 
-        schema_updates = [
-            ("username", "`username` VARCHAR(255)"),
-            ("job_id", "`job_id` VARCHAR(100)"),
-            ("job_name", "`job_name` VARCHAR(255)"),
-            ("application", "`application` VARCHAR(100)"),
-            ("status", "`status` VARCHAR(50)"),
-            ("partition", "`partition` VARCHAR(100)"),
-            ("workdir", "`workdir` VARCHAR(500)"),
-            ("input_file", "`input_file` VARCHAR(500)"),
-            ("output_path", "`output_path` VARCHAR(500)"),
-            ("error_path", "`error_path` VARCHAR(500)"),
-            ("script_path", "`script_path` VARCHAR(500)")
-        ]
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS users (
+                id INT AUTO_INCREMENT PRIMARY KEY,
+                username VARCHAR(255) NOT NULL UNIQUE,
+                email VARCHAR(255) DEFAULT NULL,
+                password_hash VARCHAR(255) NOT NULL,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                UNIQUE KEY ux_user_email (email)
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+        """)
 
-        for col, definition in schema_updates:
-            cur.execute("SHOW COLUMNS FROM form_submissions LIKE %s", (col,))
-            if not cur.fetchone():
-                cur.execute(f"ALTER TABLE form_submissions ADD COLUMN {definition}")
+        # Ensure the email column exists for existing databases
+        try:
+            cur.execute("ALTER TABLE users ADD COLUMN email VARCHAR(255) DEFAULT NULL")
+        except Exception:
+            pass
+        try:
+            cur.execute("CREATE UNIQUE INDEX ux_user_email ON users (email)")
+        except Exception:
+            pass
+
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS user_templates (
+                id INT AUTO_INCREMENT PRIMARY KEY,
+                username VARCHAR(255) NOT NULL,
+                name VARCHAR(255) NOT NULL,
+                template_json JSON NOT NULL,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+                UNIQUE KEY ux_user_template (username, name)
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+        """)
+
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS saved_forms (
+                username VARCHAR(255) NOT NULL PRIMARY KEY,
+                form_schema JSON NOT NULL,
+                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+        """)
+
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS form_submissions (
+                id INT AUTO_INCREMENT PRIMARY KEY,
+                `username` VARCHAR(255) NOT NULL,
+                `submission_json` JSON NOT NULL,
+                `job_id` VARCHAR(100) NOT NULL,
+                `job_name` VARCHAR(255),
+                `application` VARCHAR(100),
+                `status` VARCHAR(50),
+                `partition` VARCHAR(100),
+                `workdir` VARCHAR(500),
+                `input_file` VARCHAR(500),
+                `output_path` VARCHAR(500),
+                `error_path` VARCHAR(500),
+                `script_path` VARCHAR(500),
+                `created_at` TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                INDEX idx_username (`username`),
+                INDEX idx_job_id (`job_id`)
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+        """)
 
         cur.close()
         mysql.connection.commit()
     except Exception as e:
-        print("[DB SCHEMA] Unable to ensure schema columns:", e)
+        print('[DB SCHEMA] Unable to ensure schema:', e)
+
+
+# ================= AUTH =================
+
+@app.route('/login', methods=['GET', 'POST'])
+def login():
+    if 'username' in session:
+        return redirect(url_for('builder'))
+
+    error = None
+    if request.method == 'POST':
+        username = request.form.get('username', '').strip()
+        password = request.form.get('password', '')
+
+        if not username or not password:
+            error = 'Username and password are required.'
+        else:
+            if AUTH_MODE == 'pam':
+                if not pam:
+                    error = 'PAM support is not installed on this server.'
+                elif pam.authenticate(username, password):
+                    session['username'] = username
+                    return redirect(url_for('builder'))
+                else:
+                    error = 'Invalid cluster username or password.'
+            elif AUTH_MODE == 'ldap':
+                success, result = ldap_authenticate(username, password)
+                if success:
+                    session['username'] = username
+                    return redirect(url_for('builder'))
+                error = result
+            else:
+                cur = mysql.connection.cursor()
+                cur.execute(
+                    'SELECT username, password_hash FROM users WHERE username = %s OR email = %s',
+                    (username, username)
+                )
+                row = cur.fetchone()
+                cur.close()
+
+                if row and check_password_hash(row['password_hash'], password):
+                    session['username'] = row['username']
+                    return redirect(url_for('builder'))
+                error = 'Invalid username/email or password.'
+
+    return render_template('login.html', error=error, auth_mode=AUTH_MODE)
+
+
+@app.route('/register', methods=['GET', 'POST'])
+def register():
+    if AUTH_MODE in ('pam', 'ldap'):
+        return redirect(url_for('login'))
+
+    if 'username' in session:
+        return redirect(url_for('builder'))
+
+    error = None
+    if request.method == 'POST':
+        username = request.form.get('username', '').strip()
+        email = request.form.get('email', '').strip().lower()
+        password = request.form.get('password', '')
+        confirm = request.form.get('confirm', '')
+
+        if AUTH_MODE == 'pam':
+            error = 'Registration is disabled when using cluster PAM authentication. Use your cluster login instead.'
+        elif not username or not email or not password or not confirm:
+            error = 'All fields are required.'
+        elif password != confirm:
+            error = 'Passwords do not match.'
+        else:
+            cur = mysql.connection.cursor()
+            cur.execute('SELECT id FROM users WHERE username = %s OR email = %s', (username, email))
+            existing = cur.fetchone()
+            if existing:
+                error = 'Username or email already exists.'
+            else:
+                password_hash = generate_password_hash(password)
+                cur.execute('INSERT INTO users (username, email, password_hash) VALUES (%s, %s, %s)', (username, email, password_hash))
+                mysql.connection.commit()
+                session['username'] = username
+                cur.close()
+                return redirect(url_for('builder'))
+            cur.close()
+
+    return render_template('register.html', error=error, auth_mode=AUTH_MODE)
+
+
+@app.route('/forgot-username', methods=['GET', 'POST'])
+def forgot_username():
+    if 'username' in session:
+        return redirect(url_for('builder'))
+
+    error = None
+    username = None
+    if request.method == 'POST':
+        email = request.form.get('email', '').strip().lower()
+        if not email:
+            error = 'Please enter your registered email address.'
+        else:
+            cur = mysql.connection.cursor()
+            cur.execute('SELECT username FROM users WHERE email = %s', (email,))
+            row = cur.fetchone()
+            cur.close()
+            if row:
+                username = row['username']
+            else:
+                error = 'No account was found with that email address.'
+    return render_template('forgot_username.html', error=error, username=username)
+
+
+@app.route('/forgot-password', methods=['GET', 'POST'])
+def forgot_password():
+    if 'username' in session:
+        return redirect(url_for('builder'))
+
+    error = None
+    success = None
+    if request.method == 'POST':
+        identifier = request.form.get('identifier', '').strip()
+        password = request.form.get('password', '')
+        confirm = request.form.get('confirm', '')
+
+        if not identifier or not password or not confirm:
+            error = 'All fields are required.'
+        elif password != confirm:
+            error = 'Passwords do not match.'
+        else:
+            cur = mysql.connection.cursor()
+            cur.execute('SELECT username FROM users WHERE username = %s OR email = %s', (identifier, identifier))
+            row = cur.fetchone()
+            if not row:
+                cur.close()
+                error = 'No user found with that username or email.'
+            else:
+                username = row['username']
+                password_hash = generate_password_hash(password)
+                cur.execute('UPDATE users SET password_hash = %s WHERE username = %s', (password_hash, username))
+                mysql.connection.commit()
+                cur.close()
+                success = 'Your password has been reset. You can now log in.'
+    return render_template('forgot_password.html', error=error, success=success)
+
+
+@app.route('/logout')
+def logout():
+    session.clear()
+    return redirect(url_for('login'))
+
 
 # ================= ROUTES =================
 
 @app.route('/')
+@login_required
 def builder():
-    return render_template("builder.html")
+    return render_template('builder.html', username=session.get('username'))
 
 
 @app.route('/form')
 def render_form():
-    return render_template("render.html")
+    return render_template('render.html')
 
 
 # ================= SAVE FORM =================
 
 @app.route('/save', methods=['POST'])
+@login_required
 def save_form():
-    global current_form_schema
     try:
         data = request.get_json()
-
         if not data or 'fields' not in data:
-            return jsonify({"error": "Invalid schema"}), 400
+            return jsonify({'error': 'Invalid schema'}), 400
 
-        current_form_schema = data
-        persist_saved_form(data)
+        username = get_current_username()
+        cur = mysql.connection.cursor()
+        cur.execute(
+            'INSERT INTO saved_forms (username, form_schema) VALUES (%s, %s) '
+            'ON DUPLICATE KEY UPDATE form_schema = VALUES(form_schema), updated_at = NOW()',
+            (username, json.dumps(data))
+        )
+        mysql.connection.commit()
+        cur.close()
 
-        return jsonify({"status": "saved"})
-
+        return jsonify({'status': 'saved'})
     except Exception as e:
-        return jsonify({"error": str(e)}), 500
+        return jsonify({'error': str(e)}), 500
 
 
 @app.route('/get-form', methods=['GET'])
+@login_required
 def get_form():
-    if not current_form_schema:
-        return jsonify({"fields": []}), 404
+    try:
+        username = get_current_username()
+        cur = mysql.connection.cursor()
+        cur.execute('SELECT form_schema FROM saved_forms WHERE username = %s', (username,))
+        row = cur.fetchone()
+        cur.close()
 
-    return jsonify(current_form_schema)
+        if not row or not row.get('form_schema'):
+            return jsonify({'fields': []}), 404
+
+        form_schema = row['form_schema']
+        if isinstance(form_schema, str):
+            form_schema = json.loads(form_schema)
+
+        return jsonify(form_schema)
+    except Exception as e:
+        return jsonify({'error': str(e)}), 500
 
 
 @app.route('/templates', methods=['GET'])
+@login_required
 def get_templates():
-    return jsonify(templates_cache)
+    try:
+        username = get_current_username()
+        cur = mysql.connection.cursor()
+        cur.execute('SELECT name, template_json FROM user_templates WHERE username = %s ORDER BY updated_at DESC', (username,))
+        rows = cur.fetchall()
+        cur.close()
+
+        templates = []
+        for row in rows:
+            template_json = row['template_json']
+            if isinstance(template_json, str):
+                template_json = json.loads(template_json)
+            templates.append({
+                'name': row['name'],
+                'schema': template_json
+            })
+
+        return jsonify(templates)
+    except Exception as e:
+        return jsonify({'error': str(e)}), 500
 
 
 @app.route('/templates', methods=['POST'])
+@login_required
 def save_template():
-    global templates_cache
     try:
         data = request.get_json()
         if not data or 'name' not in data or 'schema' not in data:
-            return jsonify({"error": "Invalid template data"}), 400
+            return jsonify({'error': 'Invalid template data'}), 400
 
-        template = {
-            "id": str(uuid.uuid4()),
-            "name": data['name'],
-            "schema": data['schema']
-        }
+        username = get_current_username()
+        name = data['name']
+        schema_json = json.dumps(data['schema'])
 
-        for idx, existing in enumerate(templates_cache):
-            if existing.get('name') == data['name']:
-                template['id'] = existing.get('id', template['id'])
-                templates_cache[idx] = template
-                break
+        cur = mysql.connection.cursor()
+        cur.execute('SELECT id FROM user_templates WHERE username = %s AND name = %s', (username, name))
+        existing = cur.fetchone()
+
+        if existing:
+            cur.execute(
+                'UPDATE user_templates SET template_json = %s, updated_at = NOW() WHERE id = %s',
+                (schema_json, existing['id'])
+            )
         else:
-            templates_cache.append(template)
+            cur.execute(
+                'INSERT INTO user_templates (username, name, template_json) VALUES (%s, %s, %s)',
+                (username, name, schema_json)
+            )
 
-        persist_templates(templates_cache)
-        return jsonify({"status": "saved", "template": template})
+        mysql.connection.commit()
+        cur.close()
 
+        return jsonify({'status': 'saved', 'template': {'name': name, 'schema': data['schema']}})
     except Exception as e:
-        return jsonify({"error": str(e)}), 500
+        return jsonify({'error': str(e)}), 500
 
 
 @app.route('/templates/rename', methods=['POST'])
+@login_required
 def rename_template():
-    global templates_cache
     try:
         data = request.get_json()
         if not data or 'old_name' not in data or 'new_name' not in data:
-            return jsonify({"error": "Invalid rename request"}), 400
+            return jsonify({'error': 'Invalid rename request'}), 400
 
+        username = get_current_username()
         old_name = data['old_name']
         new_name = data['new_name']
+
         if old_name == new_name:
-            return jsonify({"status": "no_change"})
+            return jsonify({'status': 'no_change'})
 
-        template = next((t for t in templates_cache if t.get('name') == old_name), None)
-        if not template:
-            return jsonify({"error": "Template not found"}), 404
+        cur = mysql.connection.cursor()
+        cur.execute('SELECT id FROM user_templates WHERE username = %s AND name = %s', (username, old_name))
+        existing = cur.fetchone()
+        if not existing:
+            cur.close()
+            return jsonify({'error': 'Template not found'}), 404
 
-        if any(t.get('name') == new_name for t in templates_cache):
-            return jsonify({"error": "Target template name already exists"}), 400
+        cur.execute('SELECT id FROM user_templates WHERE username = %s AND name = %s', (username, new_name))
+        duplicate = cur.fetchone()
+        if duplicate:
+            cur.close()
+            return jsonify({'error': 'Target template name already exists'}), 400
 
-        template['name'] = new_name
-        persist_templates(templates_cache)
-        return jsonify({"status": "renamed", "template": template})
+        cur.execute('UPDATE user_templates SET name = %s, updated_at = NOW() WHERE id = %s', (new_name, existing['id']))
+        mysql.connection.commit()
+        cur.close()
 
+        return jsonify({'status': 'renamed', 'template': {'name': new_name}})
     except Exception as e:
-        return jsonify({"error": str(e)}), 500
+        return jsonify({'error': str(e)}), 500
+
+
+@app.route('/templates/delete', methods=['POST'])
+@login_required
+def delete_template():
+    try:
+        data = request.get_json()
+        if not data or 'name' not in data:
+            return jsonify({'error': 'Invalid delete request'}), 400
+
+        username = get_current_username()
+        cur = mysql.connection.cursor()
+        cur.execute('DELETE FROM user_templates WHERE username = %s AND name = %s', (username, data['name']))
+        mysql.connection.commit()
+        cur.close()
+
+        return jsonify({'status': 'deleted'})
+    except Exception as e:
+        return jsonify({'error': str(e)}), 500
 
 
 # ================= SUBMIT =================
@@ -305,21 +675,33 @@ def submit_form():
         data.pop('g-recaptcha-response', None)
 
         # ===== FILE UPLOAD =====
+        uploaded_files = {}
         for key in request.files:
             file = request.files[key]
             if file and file.filename:
                 filename = secure_filename(file.filename)
                 unique_filename = f"{uuid.uuid4().hex}_{filename}"
-                filepath = os.path.join(app.config['UPLOAD_FOLDER'], unique_filename)
-                file.save(filepath)
-                data[key] = f"/{filepath.replace(os.sep, '/')}"
+
+                # Save locally first
+                local_filepath = os.path.join(app.config['UPLOAD_FOLDER'], unique_filename)
+                file.save(local_filepath)
+
+                # Upload to HPC server
+                remote_filepath = f"/tmp/{unique_filename}"
+                success, error = upload_file_to_hpc(local_filepath, remote_filepath)
+                if success:
+                    data[key] = remote_filepath
+                    uploaded_files[key] = remote_filepath
+                else:
+                    print(f"Failed to upload {key} to HPC: {error}")
+                    data[key] = f"/{local_filepath.replace(os.sep, '/')}"  # fallback to local path
 
         cleaned_data = {k: v for k, v in data.items() if v not in ("", None)}
 
         print("FORM DATA:", cleaned_data)
 
         # ===== GENERATE SCRIPT =====
-        script_content = generate_script(cleaned_data)
+        script_content, actual_output_path, actual_error_path = generate_script(cleaned_data)
 
         script_name = f"job_{uuid.uuid4().hex}.sh"
         script_path = os.path.join(SCRIPT_FOLDER, script_name)
@@ -336,22 +718,29 @@ def submit_form():
             job_status = 'COMPLETED'
         else:
             job_status = 'SUBMITTED'
-            result = subprocess.run(
-                ["sbatch", script_path],
-                capture_output=True,
-                text=True
-            )
 
-            print("SBATCH STDOUT:", result.stdout)
-            print("SBATCH STDERR:", result.stderr)
-
-            if result.returncode != 0:
+            # Upload script to HPC server
+            remote_script_path = f"/tmp/{script_name}"
+            success, error = upload_file_to_hpc(script_path, remote_script_path)
+            if not success:
                 return jsonify({
-                    "error": "Job submission failed",
-                    "details": result.stderr
+                    "error": "Failed to upload script to HPC server",
+                    "details": error
                 }), 500
 
-            output = result.stdout.strip()
+            # Submit job on HPC server
+            output, error = run_ssh_command(f"sbatch {remote_script_path}")
+
+            print("SSH SBATCH STDOUT:", output)
+            print("SSH SBATCH STDERR:", error)
+
+            if error and not output.strip():
+                return jsonify({
+                    "error": "Job submission failed",
+                    "details": error
+                }), 500
+
+            output = output.strip()
 
             if "Submitted batch job" in output:
                 job_id = output.split()[-1]
@@ -360,6 +749,9 @@ def submit_form():
                     "error": "Job ID extraction failed",
                     "output": output
                 }), 500
+
+            # Clean up remote script
+            run_ssh_command(f"rm {remote_script_path}")
 
         # ===== STORE IN DB =====
         cleaned_data['job_id'] = job_id
@@ -375,8 +767,8 @@ def submit_form():
         partition = get_clean_value('partition', '')
         workdir = get_clean_value('workdir', '')
         input_file = get_clean_value('input_file', '')
-        output_path = get_clean_value('output', '')
-        error_path = get_clean_value('error', '')
+        output_path = actual_output_path
+        error_path = actual_error_path
 
         cur = mysql.connection.cursor()
         username = get_current_username()
@@ -404,11 +796,14 @@ def submit_form():
         return jsonify({
             "status": "submitted",
             "job_id": job_id,
-            "message": output
+            "message": output,
+            "script": script_content
         })
 
     except Exception as e:
-        return jsonify({"error": str(e)}), 500
+        print("[SUBMIT ERROR]", str(e))
+        traceback.print_exc()
+        return jsonify({"error": str(e), "trace": traceback.format_exc()}), 500
 
 
 # ================= FILE UPLOAD =================
@@ -436,10 +831,15 @@ def upload_file():
 # ================= SUBMISSIONS =================
 
 @app.route('/submissions', methods=['GET'])
+@login_required
 def get_submissions():
     try:
+        username = get_current_username()
         cur = mysql.connection.cursor()
-        cur.execute("SELECT submission_json, created_at FROM form_submissions ORDER BY created_at DESC")
+        cur.execute(
+            "SELECT submission_json, created_at FROM form_submissions WHERE username = %s ORDER BY created_at DESC",
+            (username,)
+        )
         rows = cur.fetchall()
         cur.close()
 
@@ -458,10 +858,15 @@ def get_submissions():
 # ================= EXPORT CSV =================
 
 @app.route('/export-csv')
+@login_required
 def export_csv():
     try:
+        username = get_current_username()
         cur = mysql.connection.cursor()
-        cur.execute("SELECT submission_json FROM form_submissions ORDER BY created_at DESC")
+        cur.execute(
+            "SELECT submission_json FROM form_submissions WHERE username = %s ORDER BY created_at DESC",
+            (username,)
+        )
         rows = cur.fetchall()
         cur.close()
 
@@ -492,6 +897,7 @@ def export_csv():
 
 # ================= JOBS API =================
 @app.route('/jobs', methods=['GET'])
+@login_required
 def get_jobs():
     def safe_value(value, default='N/A'):
         return value if value else default
@@ -504,7 +910,6 @@ def get_jobs():
                     return value
         return default
 
-    username = os.getenv('USER') or os.getenv('USERNAME') or getpass.getuser()
     jobs = []
     active_job_ids = set()
     job_meta = {}
@@ -543,13 +948,10 @@ def get_jobs():
 
     if os.name != 'nt':
         try:
-            result = subprocess.run(
-                ["squeue", "-h", "-u", username, "-o", "%i|%j|%P|%l|%L|%S|%T"],
-                capture_output=True,
-                text=True
-            )
-            if result.returncode == 0:
-                for line in result.stdout.strip().splitlines():
+            # Use SSH to run squeue on the remote HPC server
+            output, error = run_ssh_command(f"squeue -h -u {username} -o '%i|%j|%P|%l|%L|%S|%T'")
+            if output:
+                for line in output.strip().splitlines():
                     if not line.strip():
                         continue
                     parts = line.split("|")
@@ -559,6 +961,22 @@ def get_jobs():
                     job_id = job_id.strip()
                     meta = job_meta.get(job_id, {})
                     status = state.strip() or 'RUNNING'
+                    
+                    # Get basic resource usage for running jobs
+                    resource_info = {}
+                    try:
+                        usage_output, usage_error = run_ssh_command(f"sacct -j {job_id} --format=Elapsed,MaxRSS,AllocTRES -P -n | tail -1")
+                        if usage_output:
+                            usage_parts = usage_output.strip().split('|')
+                            if len(usage_parts) >= 3:
+                                resource_info = {
+                                    'elapsed': usage_parts[0].strip(),
+                                    'max_rss': usage_parts[1].strip(),
+                                    'allocated_tres': usage_parts[2].strip()
+                                }
+                    except Exception:
+                        pass
+                    
                     jobs.append({
                         "job_id": job_id,
                         "name": safe_value(meta.get('job_name'), name.strip() or 'N/A'),
@@ -572,7 +990,8 @@ def get_jobs():
                         "output_path": safe_value(meta.get('output_path'), 'N/A'),
                         "error_path": safe_value(meta.get('error_path'), 'N/A'),
                         "cancelable": status.upper() in ['RUNNING', 'PENDING'],
-                        "details_available": True
+                        "details_available": True,
+                        "resource_usage": resource_info
                     })
                     active_job_ids.add(job_id)
         except Exception:
@@ -600,6 +1019,7 @@ def get_jobs():
 
 
 @app.route('/job-details', methods=['GET'])
+@login_required
 def job_details():
     job_id = request.args.get('job_id')
     if not job_id:
@@ -644,31 +1064,61 @@ def job_details():
 
         if os.name != 'nt':
             try:
-                queue_result = subprocess.run(
-                    ["squeue", "-h", "-j", job_id, "-o", "%T|%S"],
-                    capture_output=True,
-                    text=True
-                )
-                if queue_result.returncode == 0 and queue_result.stdout.strip():
-                    for line in queue_result.stdout.strip().splitlines():
-                        state, start_time = [part.strip() for part in line.split("|", 1)]
-                        if state:
-                            details['status'] = state
-                            details['timeline'].append({"state": state, "time": start_time or 'N/A'})
+                # Use SSH to run squeue on the remote HPC server for current status
+                output, error = run_ssh_command(f"squeue -h -j {job_id} -o '%T|%S|%R|%N'")
+                if output:
+                    for line in output.strip().splitlines():
+                        parts = [part.strip() for part in line.split("|")]
+                        if len(parts) >= 4:
+                            state, start_time, reason, nodes = parts[0], parts[1], parts[2], parts[3]
+                            if state:
+                                details['status'] = state
+                                details['timeline'].append({"state": state, "time": start_time or 'N/A'})
+                                if reason and reason != 'None':
+                                    details['reason'] = reason
+                                if nodes and nodes != 'None':
+                                    details['nodes'] = nodes
             except Exception:
                 pass
 
             try:
-                sacct_result = subprocess.run(
-                    ["sacct", "-j", job_id, "--format=JobID,State,Elapsed,MaxRSS,AllocTRES%30"],
-                    capture_output=True,
-                    text=True
-                )
-                if sacct_result.returncode == 0 and sacct_result.stdout.strip():
-                    usage_lines = sacct_result.stdout.strip().splitlines()
+                # Use SSH to run sacct on the remote HPC server for detailed usage
+                output, error = run_ssh_command(f"sacct -j {job_id} --format=JobID,State,Elapsed,MaxRSS,AllocTRES%50,CPUTime,MaxVMSize,Submit,Start,End -P")
+                if output:
+                    usage_lines = output.strip().splitlines()
                     if len(usage_lines) > 1:
-                        details['usage'] = usage_lines[1:]
-            except Exception:
+                        # Parse the header and data
+                        header = usage_lines[0].split('|')
+                        data_lines = usage_lines[1:]
+                        
+                        parsed_usage = []
+                        for line in data_lines:
+                            if line.strip():
+                                values = line.split('|')
+                                if len(values) >= len(header):
+                                    usage_dict = {}
+                                    for i, col in enumerate(header):
+                                        if i < len(values):
+                                            usage_dict[col.strip()] = values[i].strip()
+                                    parsed_usage.append(usage_dict)
+                        
+                        details['usage'] = parsed_usage
+                        
+                        # Extract key metrics for easy display
+                        if parsed_usage:
+                            latest_usage = parsed_usage[-1]  # Get the most recent/complete entry
+                            details['resource_usage'] = {
+                                'elapsed_time': latest_usage.get('Elapsed', 'N/A'),
+                                'cpu_time': latest_usage.get('CPUTime', 'N/A'),
+                                'max_rss': latest_usage.get('MaxRSS', 'N/A'),
+                                'max_vm_size': latest_usage.get('MaxVMSize', 'N/A'),
+                                'allocated_tres': latest_usage.get('AllocTRES', 'N/A'),
+                                'submit_time': latest_usage.get('Submit', 'N/A'),
+                                'start_time': latest_usage.get('Start', 'N/A'),
+                                'end_time': latest_usage.get('End', 'N/A')
+                            }
+            except Exception as e:
+                print(f"Error getting usage data: {e}")
                 pass
 
         return jsonify(details)
@@ -677,6 +1127,7 @@ def job_details():
 
 
 @app.route('/cancel-job', methods=['POST'])
+@login_required
 def cancel_job():
     data = request.get_json() or {}
     job_id = data.get('job_id')
@@ -692,9 +1143,10 @@ def cancel_job():
         cur.close()
         return jsonify({"status": "cancelled", "job_id": job_id})
 
-    result = subprocess.run(["scancel", job_id], capture_output=True, text=True)
-    if result.returncode != 0:
-        return jsonify({"error": result.stderr.strip() or 'Failed to cancel job'}), 500
+    # Use SSH to run scancel on the remote HPC server
+    output, error = run_ssh_command(f"scancel {job_id}")
+    if error:
+        return jsonify({"error": error or 'Failed to cancel job'}), 500
 
     try:
         cur = mysql.connection.cursor()
@@ -705,6 +1157,138 @@ def cancel_job():
         pass
 
     return jsonify({"status": "cancelled", "job_id": job_id})
+
+
+@app.route('/job-status/<job_id>', methods=['GET'])
+@login_required
+def get_job_status(job_id):
+    """Get real-time status and resource usage for a specific job."""
+    if not job_id:
+        return jsonify({"error": "Missing job_id"}), 400
+
+    try:
+        username = get_current_username()
+        
+        # Check if user owns this job
+        cur = mysql.connection.cursor()
+        cur.execute("SELECT job_id FROM form_submissions WHERE job_id = %s AND username = %s", (job_id, username))
+        if not cur.fetchone():
+            cur.close()
+            return jsonify({"error": "Job not found or access denied"}), 404
+        cur.close()
+
+        status_info = {
+            "job_id": job_id,
+            "status": "UNKNOWN",
+            "resource_usage": {},
+            "last_updated": None
+        }
+
+        if os.name != 'nt':
+            try:
+                # Get current job status
+                output, error = run_ssh_command(f"squeue -h -j {job_id} -o '%T|%S|%R|%N|%l|%L'")
+                if output and not error:
+                    parts = [part.strip() for part in output.strip().split("|")]
+                    if len(parts) >= 6:
+                        status_info.update({
+                            "status": parts[0] or "UNKNOWN",
+                            "start_time": parts[1] or None,
+                            "reason": parts[2] or None,
+                            "nodes": parts[3] or None,
+                            "time_limit": parts[4] or None,
+                            "time_left": parts[5] or None
+                        })
+                else:
+                    # Job might be completed, check sacct
+                    output, error = run_ssh_command(f"sacct -j {job_id} --format=State,End -P -n | head -1")
+                    if output:
+                        parts = output.strip().split('|')
+                        if len(parts) >= 2:
+                            status_info["status"] = parts[0].strip()
+                            status_info["end_time"] = parts[1].strip() if parts[1].strip() != 'Unknown' else None
+
+                # Get resource usage
+                usage_output, usage_error = run_ssh_command(f"sacct -j {job_id} --format=Elapsed,MaxRSS,AllocTRES,CPUTime,MaxVMSize -P -n | tail -1")
+                if usage_output:
+                    usage_parts = usage_output.strip().split('|')
+                    if len(usage_parts) >= 5:
+                        status_info["resource_usage"] = {
+                            "elapsed_time": usage_parts[0].strip(),
+                            "max_rss": usage_parts[1].strip(),
+                            "allocated_tres": usage_parts[2].strip(),
+                            "cpu_time": usage_parts[3].strip(),
+                            "max_vm_size": usage_parts[4].strip()
+                        }
+
+                status_info["last_updated"] = str(datetime.now())
+
+            except Exception as e:
+                print(f"Error getting job status: {e}")
+                status_info["error"] = str(e)
+
+        return jsonify(status_info)
+
+    except Exception as e:
+        return jsonify({"error": str(e)}), 500
+
+
+@app.route('/download-output', methods=['GET'])
+@login_required
+def download_output():
+    job_id = request.args.get('job_id')
+    file_type = request.args.get('type', 'output')  # 'output' or 'error'
+
+    if not job_id:
+        return jsonify({"error": "Missing job_id"}), 400
+
+    try:
+        username = get_current_username()
+        cur = mysql.connection.cursor()
+        cur.execute(
+            "SELECT `output_path`, `error_path` FROM form_submissions WHERE `job_id` = %s AND `username` = %s",
+            (job_id, username)
+        )
+        row = cur.fetchone()
+        cur.close()
+
+        if not row:
+            return jsonify({"error": "Job not found"}), 404
+
+        file_path = row['output_path'] if file_type == 'output' else row['error_path']
+        if not file_path:
+            return jsonify({"error": f"No {file_type} file path found"}), 404
+
+        # Download file from HPC server to a local temporary file
+        with tempfile.NamedTemporaryFile(delete=False, prefix=f"job_{job_id}_{file_type}_", suffix=".txt") as tmp:
+            local_temp_path = tmp.name
+
+        success, error = download_file_from_hpc(file_path, local_temp_path)
+        if not success:
+            try:
+                os.remove(local_temp_path)
+            except Exception:
+                pass
+            return jsonify({"error": f"Failed to download file: {error}"}), 500
+
+        # Read and return the file content
+        with open(local_temp_path, 'r', encoding='utf-8', errors='replace') as f:
+            content = f.read()
+
+        # Clean up temp file
+        try:
+            os.remove(local_temp_path)
+        except Exception:
+            pass
+
+        response = make_response(content)
+        response.headers["Content-Disposition"] = f"attachment; filename=job_{job_id}_{file_type}.txt"
+        response.headers["Content-Type"] = "text/plain"
+
+        return response
+
+    except Exception as e:
+        return jsonify({"error": str(e)}), 500
 
 
 @app.route('/list-dir', methods=['GET'])
@@ -789,7 +1373,7 @@ def download_script():
         if not data:
             return "No data received", 400
 
-        script_content = generate_script(data)
+        script_content, _, _ = generate_script(data)
 
         response = make_response(script_content)
         response.headers["Content-Disposition"] = "attachment; filename=user_script.sh"
@@ -938,22 +1522,22 @@ def generate_script(data):
     if exclusive == "Exclusive":
         lines.append("#SBATCH --exclusive")
     
-    log_dir = workdir if workdir else "$PWD"
-    
     if output_path:
         lines.append(f"#SBATCH -o {output_path}")
-    
+        actual_output = output_path
     else:
-        lines.append(f"#SBATCH -o {log_dir}/{jobname}.%j.out")
+        lines.append(f"#SBATCH -o {jobname}.%j.out")
+        actual_output = f"{jobname}.%j.out"
+
     if error_path:
         lines.append(f"#SBATCH -e {error_path}")
+        actual_error = error_path
     else:
-        lines.append(f"#SBATCH -e {log_dir}/{jobname}.%j.err")
-        
+        lines.append(f"#SBATCH -e {jobname}.%j.err")
+        actual_error = f"{jobname}.%j.err"
+
     if workdir:
         lines.append(f"#SBATCH -D {workdir}")
-    else:
-        lines.append("#SBATCH -D $PWD")
     if email:
         lines.append(f"#SBATCH --mail-user={email}")
         lines.append("#SBATCH --mail-type=ALL")
@@ -994,25 +1578,112 @@ def generate_script(data):
     # Move to working directory (IMPORTANT for all jobs)
     if workdir:
         lines.append(f"cd {workdir}")
+    else:
+        lines.append('cd "$SLURM_SUBMIT_DIR"')
 
     # Determine command to run
     if application == "HMMER":
         # Environment Setup
         if module_name:
             lines.append(f"module load {module_name}")
+        else:
+            lines.append("module load hmmer")
+
         if hmmer_path:
             lines.append(f"export PATH={hmmer_path}:$PATH")
 
-        # Working Directory
+        # Working Directory for application-level scripts
         if workdir_app:
             lines.append(f"cd {workdir_app}")
 
-        # Command
-        if hmm_file and fasta_file:
-            lines.append('echo "Running HMMER hmmsearch..."')
-            lines.append(f"hmmsearch {hmm_file} {fasta_file}")
+        alignment_file = get_value("alignment_file", "")
+        output_hmm = get_value("output_hmm", "") or (hmm_file if hmm_file else "")
+        hmm_status = get_value("hmm_status", "")
+        hmm_algorithm = get_value("hmm_algorithm", "")
+        sequence_database = get_value("sequence_database", "")
+        evalue = get_value("evalue", "")
+        bit_score = get_value("bit_score", "")
+        log_file = get_value("log_file", "")
+
+        # If provided by user, use output path as the HMM file destination
+        if not output_hmm and alignment_file:
+            output_hmm = os.path.basename(alignment_file).replace('.sto', '.hmm')
+
+        if alignment_file and output_hmm:
+            lines.append('echo "Running HMMER hmmbuild..."')
+            hmmbuild_opts = f"{hmm_algorithm}" if hmm_algorithm and hmm_algorithm.lower() != 'none' else ""
+            hmmbuild_cmd = f"hmmbuild {hmmbuild_opts} {output_hmm} {alignment_file}".strip()
+            lines.append(f"echo Running: {hmmbuild_cmd}")
+            lines.append(hmmbuild_cmd)
+            if hmm_status:
+                lines.append(f"echo HMM status: {hmm_status}")
         else:
-            lines.append('echo "ERROR: Missing HMMER input files"')
+            lines.append('echo "ERROR: Missing alignment or output HMM file for hmmbuild"')
+
+        if sequence_database and output_hmm:
+            lines.append('echo "Running HMMER hmmsearch..."')
+            hmmsearch_cmd = "hmmsearch"
+            if evalue:
+                hmmsearch_cmd += f" --E {evalue}"
+            if bit_score:
+                hmmsearch_cmd += f" --T {bit_score}"
+            if log_file:
+                hmmsearch_cmd += f" --tblout {log_file}"
+            hmmsearch_cmd += f" {output_hmm} {sequence_database}"
+            lines.append(f"echo Running: {hmmsearch_cmd}")
+            lines.append(hmmsearch_cmd)
+
+        # Return here to avoid generic application fallback
+        return "\n".join(lines), actual_output, actual_error
+
+    elif application == "MEME":
+        lines.append("module load meme")
+
+        sequence_file = get_value("sequence_file", "")
+        output_dir = get_value("output_dir", "meme_out")
+        output_format = get_value("output_format", "").strip().upper()
+        min_sites = get_value("min_sites", "")
+        evalue_threshold = get_value("evalue_threshold", "")
+        max_sites = get_value("max_sites", "")
+        min_width = get_value("min_width", "")
+        max_width = get_value("max_width", "")
+        max_motifs = get_value("max_motifs", "")
+        negative_file = get_value("negative_file", "")
+        background_model = get_value("background_model", "")
+        dna_search = get_value("dna_search", "").strip().lower()
+
+        if sequence_file:
+            meme_args = [sequence_file, f"-oc {output_dir}"]
+            if output_format == "HTML":
+                meme_args.append("-html")
+            elif output_format == "TEXT":
+                meme_args.append("-text")
+            if min_sites:
+                meme_args.append(f"-minsites {min_sites}")
+            if evalue_threshold:
+                meme_args.append(f"-evt {evalue_threshold}")
+            if max_sites:
+                meme_args.append(f"-maxsites {max_sites}")
+            if min_width:
+                meme_args.append(f"-minw {min_width}")
+            if max_width:
+                meme_args.append(f"-maxw {max_width}")
+            if max_motifs:
+                meme_args.append(f"-nmotifs {max_motifs}")
+            if negative_file:
+                meme_args.append(f"-neg {negative_file}")
+            if background_model:
+                meme_args.append(f"-bfile {background_model}")
+            if dna_search and dna_search.startswith("dna"):
+                meme_args.append("-dna")
+
+            meme_cmd = f"meme {' '.join(meme_args)}"
+            lines.append(f"echo Running: {meme_cmd}")
+            lines.append(meme_cmd)
+        else:
+            lines.append('echo "ERROR: Sequence file is required for MEME"')
+
+        return "\n".join(lines), actual_output, actual_error
 
     elif application in app_map:
         module_name_app, default_cmd = app_map[application]
@@ -1059,7 +1730,7 @@ def generate_script(data):
     if script_block:
         lines.append('echo "Running custom user script..."')
         lines.append(script_block)
-        return "\n".join(lines)
+        return "\n".join(lines), actual_output, actual_error
 
     # Special handling for HMMER (already handled above)
     if application == "HMMER":
@@ -1073,17 +1744,11 @@ def generate_script(data):
         lines.append('echo "No application specified, running test job"')
         lines.append("hostname")
 
-    return "\n".join(lines)
+    return "\n".join(lines), actual_output, actual_error
 
-
-
-def initialize_app_data():
-    load_saved_form()
-    load_templates()
 
 
 if __name__ == '__main__':
-    initialize_app_data()
     try:
         with app.app_context():
             ensure_db_schema()

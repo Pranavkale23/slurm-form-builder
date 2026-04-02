@@ -30,17 +30,32 @@
       </div>
     </div>
     <div class="top-nav-actions">
+      <span class="nav-user">Logged in as <strong>{{ username }}</strong></span>
+      <a href="/logout" class="btn btn-outline">Logout</a>
       <a href="/form" target="_blank" class="btn btn-outline">Live</a>
       <button onclick="previewForm(); document.getElementById('preview-modal').style.display='flex'" class="btn btn-success">Preview</button>
       <div class="dropdown">
         <button class="btn btn-secondary dropdown-toggle">Template</button>
         <div class="dropdown-menu">
           <button type="button" onclick="saveTemplate()" class="dropdown-item">Save Template</button>
-          <button type="button" onclick="loadTemplate()" class="dropdown-item">Load Template</button>
-          <button type="button" onclick="renameTemplate()" class="dropdown-item">Rename Template</button>
+          <button type="button" onclick="openTemplateManager()" class="dropdown-item">Manage Templates</button>
         </div>
       </div>
       <button onclick="saveForm()" class="btn btn-primary">Save Form</button>
+    </div>
+  </div>
+  <div id="template-manager-modal" class="modal-overlay" style="display:none;">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h3>Your Templates</h3>
+        <button onclick="closeTemplateManager()" class="btn-close">&times;</button>
+      </div>
+      <div class="modal-body">
+        <div id="template-manager-list" class="template-manager-list">Loading templates...</div>
+      </div>
+      <div class="modal-footer">
+        <button onclick="closeTemplateManager()" class="btn btn-secondary">Close</button>
+      </div>
     </div>
   </div>
 
@@ -261,6 +276,7 @@
           </div>
           <div style="display:flex; gap:10px; flex-wrap:wrap; align-items:center;">
             <button class="btn-primary" onclick="loadJobs()" style="background:white; color:var(--primary); border:1px solid var(--border-color);">Refresh</button>
+            <button class="btn-secondary" onclick="toggleAutoRefresh()" id="auto-refresh-btn" style="background:#f3f4f6; color:#374151; border:1px solid #d1d5db;">Auto Refresh: OFF</button>
             <div id="jobs-status-badge" style="font-size:14px; color:#64748b;"></div>
           </div>
         </div>
@@ -301,8 +317,9 @@
           <ul id="job-details-timeline" style="padding-left:18px; color:#334155;"></ul>
         </div>
         <div>
-          <h3>Paths</h3>
+          <h3>Paths & Downloads</h3>
           <p id="job-details-paths" style="white-space:pre-wrap; color:#334155;"></p>
+          <div id="job-details-downloads" style="display:flex; gap:10px; flex-wrap:wrap; margin-top:10px;"></div>
         </div>
         <div>
           <h3>Submitted Form</h3>
@@ -310,11 +327,22 @@
         </div>
         <div>
           <h3>Cluster Usage</h3>
-          <pre id="job-details-usage" style="background:#f8fafc; border:1px solid #e2e8f0; padding:16px; border-radius:12px; overflow:auto; max-height:260px;"></pre>
+          <div id="job-details-resource-summary" style="display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 12px; margin-bottom: 16px;">
+            <!-- Resource summary will be populated here -->
+          </div>
+          <pre id="job-details-usage" style="background:#f8fafc; border:1px solid #e2e8f0; padding:16px; border-radius:12px; overflow:auto; max-height:260px; font-size:12px;"></pre>
         </div>
       </div>
     </div>
   </div>
 </body>
+
+<!-- Directory Browser Popup -->
+<div id="dirBrowser" style="display:none; position:fixed; top:10%; left:50%; transform:translateX(-50%);
+background:white; padding:20px; width:400px; max-height:400px; overflow:auto; border-radius:10px; z-index:9999;">
+  <h3>Select Directory</h3>
+  <div id="dirList"></div>
+  <button onclick="closeDirBrowser()">Close</button>
+</div>
 
 </html>

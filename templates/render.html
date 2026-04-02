@@ -74,6 +74,36 @@
         transform: rotate(360deg);
       }
     }
+
+    .app-tabs {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
+      gap: 10px;
+      margin-bottom: 24px;
+    }
+
+    .app-tab-button {
+      padding: 12px 16px;
+      border-radius: 10px;
+      border: 1px solid #d1d5db;
+      background: #ffffff;
+      color: #1f2937;
+      cursor: pointer;
+      font-weight: 600;
+      text-align: center;
+      transition: all 0.2s ease;
+    }
+
+    .app-tab-button:hover {
+      border-color: #4f46e5;
+      color: #4f46e5;
+    }
+
+    .app-tab-button.active {
+      background: #4f46e5;
+      color: white;
+      border-color: #4f46e5;
+    }
   </style>
 
   <script>
@@ -598,28 +628,30 @@ case 'exclusive':
             break;
 
           case 'application':
-            inputHtml = `<select id="applicationSelect" name="application" ${field.required ? 'required' : ''} style="width:100%; padding:12px; border:1px solid #cbd5e1; border-radius:8px; font-size:16px; background:white;">
-              <option value="">Select Application</option>
+            inputHtml = `<div id="applicationTabs" class="app-tabs"></div>
+              <select id="applicationSelect" name="application" ${field.required ? 'required' : ''} style="display:none;">
+                <option value="">Select Application</option>
 
-              <optgroup label="Bioinformatics">
-                <option value="MUMmer">MUMmer</option>
-                <option value="HMMER">HMMER</option>
-              </optgroup>
+                <optgroup label="Bioinformatics">
+                  <option value="MUMmer">MUMmer</option>
+                  <option value="HMMER">HMMER</option>
+                  <option value="MEME">MEME</option>
+                </optgroup>
 
-              <optgroup label="Molecular Dynamics">
-                <option value="GROMACS">GROMACS</option>
-                <option value="LAMMPS">LAMMPS</option>
-                <option value="NAMD">NAMD</option>
-              </optgroup>
+                <optgroup label="Molecular Dynamics">
+                  <option value="GROMACS">GROMACS</option>
+                  <option value="LAMMPS">LAMMPS</option>
+                  <option value="NAMD">NAMD</option>
+                </optgroup>
 
-              <optgroup label="CFD">
-                <option value="OpenFOAM">OpenFOAM</option>
-              </optgroup>
+                <optgroup label="CFD">
+                  <option value="OpenFOAM">OpenFOAM</option>
+                </optgroup>
 
-              <optgroup label="Weather">
-                <option value="WRF-ARW">WRF-ARW</option>
-              </optgroup>
-            </select>`;
+                <optgroup label="Weather">
+                  <option value="WRF-ARW">WRF-ARW</option>
+                </optgroup>
+              </select>`;
             break;
 
           case 'script_block':
@@ -697,12 +729,14 @@ case 'exclusive':
       initPhones();
       initSignatures();
 
+      renderApplicationTabs();
       document.getElementById('dynamicForm').addEventListener('submit', handleGenerateScript);
 
       // Dynamic Field Generator
       const applicationSelect = document.getElementById('applicationSelect');
       if (applicationSelect) {
         applicationSelect.addEventListener('change', function() {
+          updateApplicationTabActive();
           const app = this.value;
           const container = document.getElementById('dynamicFields');
 
@@ -1000,6 +1034,44 @@ case 'exclusive':
       });
     }
 
+    function renderApplicationTabs() {
+      const container = document.getElementById('applicationTabs');
+      const select = document.getElementById('applicationSelect');
+      if (!container || !select || !window.APPLICATION_GROUPS) return;
+
+      let html = '';
+      Object.keys(window.APPLICATION_GROUPS).forEach(group => {
+        html += `<div style="grid-column: 1/-1; font-size:14px; font-weight:700; color:#374151; margin:12px 0 6px;">${group}</div>`;
+        window.APPLICATION_GROUPS[group].forEach(app => {
+          html += `<button type="button" class="app-tab-button" data-app="${app}">${app}</button>`;
+        });
+      });
+
+      container.innerHTML = html;
+      container.querySelectorAll('.app-tab-button').forEach(btn => {
+        btn.addEventListener('click', () => {
+          select.value = btn.dataset.app;
+          select.dispatchEvent(new Event('change', { bubbles: true }));
+          updateApplicationTabActive();
+        });
+      });
+
+      updateApplicationTabActive();
+    }
+
+    function updateApplicationTabActive() {
+      const select = document.getElementById('applicationSelect');
+      if (!select) return;
+      const activeApp = select.value;
+      document.querySelectorAll('.app-tab-button').forEach(btn => {
+        if (btn.dataset.app === activeApp) {
+          btn.classList.add('active');
+        } else {
+          btn.classList.remove('active');
+        }
+      });
+    }
+
     function showValidationMessage(text) {
       const warning = document.getElementById('validationWarning');
       warning.innerText = text;
@@ -1020,7 +1092,7 @@ case 'exclusive':
         appConfig.fields.forEach(field => {
           const key = Object.keys(data).find(k => k.startsWith(field.name));
           if (!key || !data[key]) {
-            if (['input_file', 'workdir', 'hmm_file', 'fasta_file'].includes(field.name)) {
+            if (['input_file', 'workdir', 'hmm_file', 'fasta_file', 'sequence_file', 'output_dir'].includes(field.name)) {
               warnings.push(`The field "${field.label}" is required for ${application}.`);
             }
           }
@@ -1166,6 +1238,9 @@ case 'exclusive':
           // ✅ SHOW POPUP WITH JOB ID
           document.getElementById("jobIdText").innerText = "Job ID: " + result.job_id;
           document.getElementById("jobPopup").style.display = "block";
+          setTimeout(() => {
+            window.location.href = '/?tab=jobs&job_id=' + encodeURIComponent(result.job_id);
+          }, 1200);
         } else {
           alert('Submission failed');
         }
@@ -1220,10 +1295,18 @@ case 'exclusive':
 
     // Directory Browser Functions
     let currentFieldIndex = null;
-    let currentFileFieldIndex = null;
+    let currentFileFieldId = null;
 
-    function openFileBrowser(index) {
-      currentFileFieldIndex = index;
+    function openFileBrowser(fieldId) {
+      currentFileFieldId = fieldId;
+      currentFieldIndex = null;
+      document.getElementById("dirBrowser").style.display = "block";
+      loadDirectories("");
+    }
+
+    function openDirBrowser(index) {
+      currentFieldIndex = index;
+      currentFileFieldId = null;
       document.getElementById("dirBrowser").style.display = "block";
       loadDirectories("");
     }
@@ -1231,7 +1314,7 @@ case 'exclusive':
     function closeDirBrowser() {
       document.getElementById("dirBrowser").style.display = "none";
       currentFieldIndex = null;
-      currentFileFieldIndex = null;
+      currentFileFieldId = null;
     }
 
     function loadDirectories(path) {
@@ -1243,7 +1326,7 @@ case 'exclusive':
 
           // Show current path
           const header = document.createElement("div");
-          const modeText = currentFileFieldIndex !== null ? "Select File" : "Select Directory";
+          const modeText = currentFileFieldId !== null ? "Select File" : "Select Directory";
           header.innerHTML = `<b>${modeText} - Path:</b> ${data.current_path}`;
           header.style.marginBottom = "10px";
           container.appendChild(header);
@@ -1275,7 +1358,7 @@ case 'exclusive':
 
             // Select button
             const selectBtn = document.createElement("button");
-            if (currentFileFieldIndex !== null) {
+            if (currentFileFieldId !== null) {
               // File selection mode
               if (item.is_dir) {
                 selectBtn.innerText = "Open";
@@ -1287,7 +1370,7 @@ case 'exclusive':
                 selectBtn.innerText = "Select";
                 selectBtn.onclick = (e) => {
                   e.stopPropagation();
-                  const inputFileField = document.getElementById(`input_file_${currentFileFieldIndex}`);
+                  const inputFileField = document.getElementById(currentFileFieldId);
                   if (inputFileField) {
                     inputFileField.value = item.path;
                   }

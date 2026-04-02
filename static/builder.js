@@ -14,6 +14,9 @@ const APP_CONFIG = window.APP_CONFIG || {};
 const APPLICATION_GROUPS = window.APPLICATION_GROUPS || {};
 let selectedFieldIndex = null;
 let jobsRefreshTimer = null;
+let autoRefreshEnabled = false;
+let currentDirIndex = null;
+let currentFileFieldId = null;
 
 const CLUSTER_OPTIONS = {
   partitions: [],
@@ -53,25 +56,15 @@ function applyClusterOptionsToSchema(targetSchema) {
   });
 }
 
-function getTemplateStorage() {
-  const store = window.localStorage.getItem('formBuilderTemplates');
-  if (!store) return {};
-  try {
-    return JSON.parse(store);
-  } catch (error) {
-    console.warn('Invalid stored templates, resetting local cache.', error);
-    window.localStorage.removeItem('formBuilderTemplates');
-    return {};
-  }
-}
-
-async function getServerTemplates() {
+async function fetchTemplates() {
   try {
     const response = await fetch('/templates');
     if (!response.ok) return [];
-    return await response.json();
+    const result = await response.json();
+    if (!Array.isArray(result)) return [];
+    return result;
   } catch (error) {
-    console.warn('Unable to fetch server templates:', error);
+    console.warn('Unable to fetch templates:', error);
     return [];
   }
 }
@@ -79,67 +72,57 @@ async function getServerTemplates() {
 async function saveTemplate() {
   const name = prompt('Template name');
   if (!name) return;
-  const templates = getTemplateStorage();
-  templates[name] = schema;
-  window.localStorage.setItem('formBuilderTemplates', JSON.stringify(templates));
-  window.localStorage.setItem('formBuilderLastTemplate', name);
 
   try {
-    await fetch('/templates', {
+    const response = await fetch('/templates', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ name, schema })
     });
+    const result = await response.json();
+    if (!response.ok) {
+      throw new Error(result.error || 'Unable to save template');
+    }
+    alert(`Template '${name}' saved.`);
+    await updateTemplateManager();
   } catch (error) {
-    console.warn('Server save failed, but template was saved locally.', error);
+    console.warn(error);
+    alert(`Template '${name}' could not be saved.`);
   }
-
-  alert(`Template '${name}' saved.`);
 }
 
 async function loadTemplate() {
-  let templates = getTemplateStorage();
-  let names = Object.keys(templates);
-
-  if (!names.length) {
-    const serverTemplates = await getServerTemplates();
-    serverTemplates.forEach(t => {
-      templates[t.name] = t.schema;
-    });
-    window.localStorage.setItem('formBuilderTemplates', JSON.stringify(templates));
-    names = Object.keys(templates);
-  }
-
-  if (!names.length) {
+  const templates = await fetchTemplates();
+  if (!templates.length) {
     alert('No templates saved yet.');
     return;
   }
 
-  const name = prompt('Enter template name to load:\n' + names.join('\n'));
-  if (!name || !templates[name]) {
+  const name = prompt('Enter template name to load:\n' + templates.map(t => t.name).join('\n'));
+  const template = templates.find(t => t.name === name);
+  if (!template) {
     alert('Template not found.');
     return;
   }
 
-  schema = templates[name];
+  schema = template.schema;
   applyClusterOptionsToSchema(schema);
-  window.localStorage.setItem('formBuilderLastTemplate', name);
   renderBuilder();
   alert(`Loaded template '${name}'.`);
 }
 
 async function renameTemplate() {
-  let templates = getTemplateStorage();
-  const names = Object.keys(templates);
-
-  if (!names.length) {
-    const serverTemplates = await getServerTemplates();
-    serverTemplates.forEach(t => { templates[t.name] = t.schema; });
-    window.localStorage.setItem('formBuilderTemplates', JSON.stringify(templates));
+  const templates = await fetchTemplates();
+  if (!templates.length) {
+    alert('No templates available to rename.');
+    return;
   }
 
-  const oldName = prompt('Enter current template name:\n' + Object.keys(templates).join('\n'));
-  if (!oldName || !templates[oldName]) {
+  const oldName = prompt('Enter current template name:\n' + templates.map(t => t.name).join('\n'));
+  if (!oldName) return;
+
+  const existing = templates.find(t => t.name === oldName);
+  if (!existing) {
     alert('Template not found.');
     return;
   }
@@ -149,35 +132,116 @@ async function renameTemplate() {
     alert('Rename cancelled.');
     return;
   }
-  if (templates[newName]) {
-    const overwrite = confirm(`Template '${newName}' already exists. Overwrite?`);
-    if (!overwrite) return;
-  }
-
-  templates[newName] = templates[oldName];
-  delete templates[oldName];
-  window.localStorage.setItem('formBuilderTemplates', JSON.stringify(templates));
-
-  if (window.localStorage.getItem('formBuilderLastTemplate') === oldName) {
-    window.localStorage.setItem('formBuilderLastTemplate', newName);
-  }
 
   try {
-    const renameResponse = await fetch('/templates/rename', {
+    const response = await fetch('/templates/rename', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ old_name: oldName, new_name: newName })
     });
-
-    if (!renameResponse.ok) {
-      const errorPayload = await renameResponse.json().catch(() => ({}));
-      throw new Error(errorPayload.error || 'Server rename failed');
+    const result = await response.json();
+    if (!response.ok) {
+      throw new Error(result.error || 'Rename failed');
     }
+    alert(`Template renamed from '${oldName}' to '${newName}'.`);
+    await updateTemplateManager();
   } catch (error) {
-    console.warn('Server rename failed, local copy renamed only.', error);
+    console.warn(error);
+    alert('Template rename failed.');
+  }
+}
+
+async function deleteTemplate(name) {
+  if (!confirm(`Delete template '${name}'?`)) return;
+
+  try {
+    const response = await fetch('/templates/delete', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name })
+    });
+    const result = await response.json();
+    if (!response.ok) {
+      throw new Error(result.error || 'Delete failed');
+    }
+    await updateTemplateManager();
+    alert(`Template '${name}' deleted.`);
+  } catch (error) {
+    console.warn(error);
+    alert('Unable to delete template.');
+  }
+}
+
+async function openTemplateManager() {
+  document.getElementById('template-manager-modal').style.display = 'flex';
+  await updateTemplateManager();
+}
+
+function closeTemplateManager() {
+  document.getElementById('template-manager-modal').style.display = 'none';
+}
+
+async function updateTemplateManager() {
+  const templateList = document.getElementById('template-manager-list');
+  const templates = await fetchTemplates();
+  if (!templates.length) {
+    templateList.innerHTML = '<div class="empty-state">No saved templates yet. Use Save Template to create one.</div>';
+    return;
   }
 
-  alert(`Template renamed from '${oldName}' to '${newName}'.`);
+  templateList.innerHTML = templates.map(template => {
+    const jsonPreview = JSON.stringify(template.schema || {}, null, 2).slice(0, 200);
+    return `
+      <div class="template-card">
+        <div style="display:flex; justify-content:space-between; align-items:center; gap:10px; flex-wrap:wrap;">
+          <h4>${template.name}</h4>
+          <div class="template-actions">
+            <button class="btn btn-secondary" onclick="loadTemplateByName('${template.name.replace(/'/g, "\\'")}')">Load</button>
+            <button class="btn btn-warning" onclick="renameTemplateByName('${template.name.replace(/'/g, "\\'")}')">Rename</button>
+            <button class="btn btn-danger" onclick="deleteTemplate('${template.name.replace(/'/g, "\\'")}')">Delete</button>
+          </div>
+        </div>
+        <pre style="max-height:100px; overflow:auto; background:#fff; border:1px solid #e2e8f0; padding:12px; border-radius:10px;">${jsonPreview}${jsonPreview.length === 200 ? '...' : ''}</pre>
+      </div>
+    `;
+  }).join('');
+}
+
+async function loadTemplateByName(name) {
+  const templates = await fetchTemplates();
+  const template = templates.find(t => t.name === name);
+  if (!template) {
+    alert('Template not found.');
+    return;
+  }
+  schema = template.schema;
+  applyClusterOptionsToSchema(schema);
+  renderBuilder();
+  closeTemplateManager();
+  alert(`Loaded template '${name}'.`);
+}
+
+async function renameTemplateByName(oldName) {
+  const newName = prompt('Enter new template name:', oldName);
+  if (!newName || newName === oldName) {
+    return;
+  }
+  try {
+    const response = await fetch('/templates/rename', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ old_name: oldName, new_name: newName })
+    });
+    const result = await response.json();
+    if (!response.ok) {
+      throw new Error(result.error || 'Rename failed');
+    }
+    await updateTemplateManager();
+    alert(`Template renamed from '${oldName}' to '${newName}'.`);
+  } catch (error) {
+    console.warn(error);
+    alert('Template rename failed.');
+  }
 }
 
 function renderBuilder() {
@@ -194,47 +258,8 @@ function renderBuilder() {
 
 // ======= INITIALIZATION =======
 async function init() {
-  const canvas = document.getElementById("canvas");
-  let loaded = false;
-
   await loadClusterOptions();
-
-  try {
-    const response = await fetch(`/get-form?t=${Date.now()}`);
-    if (response.ok) {
-      const data = await response.json();
-      if (data && data.fields && data.fields.length) {
-        schema.fields = data.fields;
-        schema.settings = data.settings || schema.settings;
-        applyClusterOptionsToSchema(schema);
-        canvas.innerHTML = "";
-        schema.fields.forEach((f, i) => {
-          const wrapper = document.createElement("div");
-          wrapper.className = "form-element-wrapper";
-          canvas.appendChild(wrapper);
-          renderField(wrapper, f, i);
-        });
-        loaded = true;
-      }
-    }
-  } catch (error) {
-    console.log("No saved form found or error fetching form.");
-  }
-
-  if (!loaded) {
-    const lastName = window.localStorage.getItem('formBuilderLastTemplate');
-    const templates = getTemplateStorage();
-    if (lastName && templates[lastName]) {
-      schema = templates[lastName];
-      applyClusterOptionsToSchema(schema);
-      renderBuilder();
-      loaded = true;
-    }
-  }
-
-  if (!loaded) {
-    applyGlobalStyles();
-  }
+  applyGlobalStyles();
 }
 init();
 
@@ -558,6 +583,7 @@ function renderField(item, field, index) {
           <optgroup label="Bioinformatics">
             <option value="MUMmer">MUMmer</option>
             <option value="HMMER">HMMER</option>
+            <option value="MEME">MEME</option>
           </optgroup>
           <optgroup label="Molecular Dynamics">
             <option value="GROMACS">GROMACS</option>
@@ -2004,13 +2030,22 @@ function previewForm() {
 
       // Show generated script
       const scriptBox = document.getElementById("generatedScript");
-      if (scriptBox) scriptBox.innerText = result.script;
+      if (scriptBox) scriptBox.innerText = result.script || result.message || '';
 
       // Store last submission script globally
-      window.lastSubmissionData = result.script;
+      window.lastSubmissionData = result.script || result.message || '';
 
     } else {
-      alert("Submission failed");
+      let errorText = 'Submission failed';
+      try {
+        const err = await res.json();
+        if (err && err.error) {
+          errorText += ': ' + err.error;
+        }
+      } catch (_e) {
+        // ignore parse failures
+      }
+      alert(errorText);
     }
   };
 
@@ -2065,6 +2100,14 @@ function showTab(tabId) {
 
 function openDirBrowser(index) {
   currentDirIndex = index;
+  currentFileFieldId = null;
+  loadDirectory(".");
+  document.getElementById("dirBrowser").style.display = "block";
+}
+
+function openFileBrowser(fieldId) {
+  currentFileFieldId = fieldId;
+  currentDirIndex = null;
   loadDirectory(".");
   document.getElementById("dirBrowser").style.display = "block";
 }
@@ -2087,6 +2130,16 @@ function copyLink() {
     }
   });
 }
+
+function activateTabFromUrl() {
+  const params = new URLSearchParams(window.location.search);
+  const tab = params.get('tab');
+  if (tab && ['build', 'share', 'result', 'jobs'].includes(tab)) {
+    showTab(tab);
+  }
+}
+
+window.addEventListener('DOMContentLoaded', activateTabFromUrl);
 
 async function suggestModules(input, index) {
   const query = input.value.toLowerCase();
@@ -2247,8 +2300,8 @@ async function loadJobs() {
               <th>Partition</th>
               <th>Time Limit</th>
               <th>Time Left</th>
-              <th>Start Time</th>
               <th>Status</th>
+              <th>Resources</th>
               <th>Action</th>
             </tr>
           </thead>
@@ -2261,6 +2314,12 @@ async function loadJobs() {
                 'CANCELLED': '#ef4444',
                 'FAILED': '#ef4444'
               }[job.status.toUpperCase()] || '#64748b';
+              
+              const resourceInfo = job.resource_usage || {};
+              const resourceDisplay = resourceInfo.elapsed ? 
+                `Runtime: ${resourceInfo.elapsed}<br>Memory: ${resourceInfo.max_rss || 'N/A'}` : 
+                'N/A';
+              
               return `
                 <tr data-status="${job.status.toLowerCase()}">
                   <td>${job.job_id || '-'}</td>
@@ -2269,8 +2328,8 @@ async function loadJobs() {
                   <td>${job.partition || '-'}</td>
                   <td>${job.timelimit || '-'}</td>
                   <td>${job.timeleft || '-'}</td>
-                  <td>${job.start_time || '-'}</td>
                   <td><span style="display:inline-flex; align-items:center; gap:6px; padding:6px 10px; border-radius:999px; font-weight:700; color:white; background:${color};">${job.status}</span></td>
+                  <td style="font-size:12px;">${resourceDisplay}</td>
                   <td style="display:flex; gap:8px; flex-wrap:wrap; align-items:center;">
                     <button onclick="showJobDetails('${job.job_id}')" style="padding:6px 10px; border:none; border-radius:6px; background:#2563eb; color:white; cursor:pointer;">Details</button>
                     ${job.cancelable ? `<button onclick="cancelJob('${job.job_id}')" style="padding:6px 10px; border:none; border-radius:6px; background:#dc2626; color:white; cursor:pointer;">Cancel</button>` : ''}
@@ -2286,6 +2345,30 @@ async function loadJobs() {
   } catch (error) {
     console.error('Error loading jobs:', error);
     container.innerHTML = `<div style="color:#ef4444; background:#fef2f2; padding:20px; border-radius:8px; text-align:center;">Unable to load job status. ${error.message}</div>`;
+  }
+}
+
+function toggleAutoRefresh() {
+  const btn = document.getElementById('auto-refresh-btn');
+  autoRefreshEnabled = !autoRefreshEnabled;
+  
+  if (autoRefreshEnabled) {
+    btn.textContent = 'Auto Refresh: ON';
+    btn.style.background = '#22c55e';
+    btn.style.color = 'white';
+    jobsRefreshTimer = setInterval(() => {
+      if (document.getElementById('jobs').style.display !== 'none') {
+        loadJobs();
+      }
+    }, 30000); // Refresh every 30 seconds
+  } else {
+    btn.textContent = 'Auto Refresh: OFF';
+    btn.style.background = '#f3f4f6';
+    btn.style.color = '#374151';
+    if (jobsRefreshTimer) {
+      clearInterval(jobsRefreshTimer);
+      jobsRefreshTimer = null;
+    }
   }
 }
 
@@ -2347,11 +2430,47 @@ async function showJobDetails(jobId) {
     }
 
     paths.innerText = `Output: ${data.output_path || 'N/A'}\nError: ${data.error_path || 'N/A'}\nScript: ${data.script_path || 'N/A'}`;
-    formBox.innerText = JSON.stringify(data.submission || {}, null, 2);
-    if (data.usage && data.usage.length) {
-      usage.innerText = data.usage.join('\n');
+
+    // Add download buttons
+    const downloadsDiv = document.getElementById('job-details-downloads');
+    downloadsDiv.innerHTML = '';
+    if (data.output_path) {
+      downloadsDiv.innerHTML += `<button onclick="downloadJobOutput('${jobId}', 'output')" style="padding:8px 12px; border:1px solid #d1d5db; border-radius:6px; background:#2563eb; color:white; cursor:pointer;">Download Output</button>`;
+    }
+    if (data.error_path) {
+      downloadsDiv.innerHTML += `<button onclick="downloadJobOutput('${jobId}', 'error')" style="padding:8px 12px; border:1px solid #d1d5db; border-radius:6px; background:#dc2626; color:white; cursor:pointer;">Download Error</button>`;
+    }
+
+    // Display resource usage summary
+    const resourceSummary = document.getElementById('job-details-resource-summary');
+    if (data.resource_usage && Object.keys(data.resource_usage).length > 0) {
+      const usage = data.resource_usage;
+      resourceSummary.innerHTML = `
+        <div style="background:#f0f9ff; border:1px solid #0ea5e9; border-radius:8px; padding:12px;">
+          <h4 style="margin:0 0 8px 0; color:#0c4a6e; font-size:14px;">Runtime</h4>
+          <div style="font-size:18px; font-weight:600; color:#0c4a6e;">${usage.elapsed_time || 'N/A'}</div>
+        </div>
+        <div style="background:#fef3c7; border:1px solid #f59e0b; border-radius:8px; padding:12px;">
+          <h4 style="margin:0 0 8px 0; color:#92400e; font-size:14px;">Peak Memory</h4>
+          <div style="font-size:18px; font-weight:600; color:#92400e;">${usage.max_rss || 'N/A'}</div>
+        </div>
+        <div style="background:#f0fdf4; border:1px solid #22c55e; border-radius:8px; padding:12px;">
+          <h4 style="margin:0 0 8px 0; color:#166534; font-size:14px;">CPU Time</h4>
+          <div style="font-size:18px; font-weight:600; color:#166534;">${usage.cpu_time || 'N/A'}</div>
+        </div>
+        <div style="background:#fef2f2; border:1px solid #ef4444; border-radius:8px; padding:12px;">
+          <h4 style="margin:0 0 8px 0; color:#991b1b; font-size:14px;">Resources</h4>
+          <div style="font-size:14px; color:#991b1b;">${usage.allocated_tres || 'N/A'}</div>
+        </div>
+      `;
     } else {
-      usage.innerText = 'Usage details unavailable or no cluster accounting data available.';
+      resourceSummary.innerHTML = '<div style="grid-column: span 4; text-align: center; color: #64748b; padding: 20px;">Resource usage data not available yet</div>';
+    }
+    
+    if (data.usage && data.usage.length) {
+      usage.innerText = data.usage.map(u => JSON.stringify(u, null, 2)).join('\n\n');
+    } else {
+      usage.innerText = 'Detailed usage statistics will appear here once the job completes.';
     }
   } catch (err) {
     statusBadge.innerText = 'Error';
@@ -2363,32 +2482,128 @@ function closeJobDetails() {
   document.getElementById('job-details-modal').style.display = 'none';
 }
 
+async function downloadJobOutput(jobId, type) {
+  try {
+    const response = await fetch(`/download-output?job_id=${encodeURIComponent(jobId)}&type=${type}`);
+    if (!response.ok) {
+      const error = await response.json();
+      alert(`Download failed: ${error.error}`);
+      return;
+    }
+
+    const blob = await response.blob();
+    const url = window.URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `job_${jobId}_${type}.txt`;
+    document.body.appendChild(a);
+    a.click();
+    window.URL.revokeObjectURL(url);
+    document.body.removeChild(a);
+  } catch (error) {
+    alert(`Download failed: ${error.message}`);
+  }
+}
+
+// Clean up auto-refresh on page unload
+window.addEventListener('beforeunload', () => {
+  if (jobsRefreshTimer) {
+    clearInterval(jobsRefreshTimer);
+  }
+});
+
 async function loadDirectory(path) {
   const res = await fetch(`/list-dir?path=${encodeURIComponent(path)}`);
   const data = await res.json();
 
-  currentPath = data.current_path;
-
   const container = document.getElementById("dirList");
-  container.innerHTML = `<div><b>${currentPath}</b></div>`;
+  container.innerHTML = "";
 
-  if (currentPath !== "/") {
-    container.innerHTML += `<div onclick="loadDirectory('..')" style="cursor:pointer;">⬅️ ..</div>`;
+  // Show current path
+  const header = document.createElement("div");
+  const modeText = currentFileFieldId !== null ? "Select File" : "Select Directory";
+  header.innerHTML = `<b>${modeText} - Path:</b> ${data.current_path}`;
+  header.style.marginBottom = "10px";
+  container.appendChild(header);
+
+  // Back button
+  if (path && path !== "root") {
+    const backBtn = document.createElement("button");
+    backBtn.innerText = "⬅ Back";
+    backBtn.onclick = () => {
+      const parent = path.substring(0, path.lastIndexOf('/')) || "";
+      loadDirectory(parent);
+    };
+    backBtn.style.cssText = "padding:8px 12px; margin-bottom:10px; background:#f1f5f9; border:1px solid #ddd; border-radius:4px; cursor:pointer;";
+    container.appendChild(backBtn);
   }
 
+  // List directories and files
   data.items.forEach(item => {
-    container.innerHTML += `
-      <div onclick="${item.is_dir ? `loadDirectory('${currentPath}/${item.name}')` : `selectDir('${currentPath}')`}"
-           style="cursor:pointer; padding:5px;">
-        ${item.is_dir ? '📁' : '📄'} ${item.name}
-      </div>
-    `;
+    const div = document.createElement("div");
+    div.style.cssText = "cursor:pointer; padding:8px; margin:2px 0; border:1px solid #e2e8f0; border-radius:4px; display:flex; justify-content:space-between; align-items:center;";
+
+    const nameSpan = document.createElement("span");
+    if (item.is_dir) {
+      nameSpan.innerText = "📁 " + item.name;
+    } else {
+      nameSpan.innerText = "📄 " + item.name;
+    }
+    div.appendChild(nameSpan);
+
+    // Select button
+    const selectBtn = document.createElement("button");
+    if (currentFileFieldId !== null) {
+      // File selection mode
+      if (item.is_dir) {
+        selectBtn.innerText = "Open";
+        selectBtn.onclick = (e) => {
+          e.stopPropagation();
+          loadDirectory(item.path);
+        };
+      } else {
+        selectBtn.innerText = "Select";
+        selectBtn.onclick = (e) => {
+          e.stopPropagation();
+          const inputFileField = document.getElementById(currentFileFieldId);
+          if (inputFileField) {
+            inputFileField.value = item.path;
+          }
+          closeDirBrowser();
+        };
+      }
+    } else {
+      // Directory selection mode (for workdir)
+      selectBtn.innerText = "Select";
+      selectBtn.onclick = (e) => {
+        e.stopPropagation();
+        const workdirInput = document.getElementById(`dir_${currentDirIndex}`);
+        if (workdirInput) {
+          workdirInput.value = item.path || item.name;
+        }
+        closeDirBrowser();
+      };
+    }
+    selectBtn.style.cssText = "padding:4px 8px; background:#4f46e5; color:white; border:none; border-radius:4px; cursor:pointer;";
+    div.appendChild(selectBtn);
+
+    // Directory navigation
+    if (item.is_dir) {
+      div.onclick = () => {
+        if (item.path) {
+          loadDirectory(item.path);
+        } else {
+          loadDirectory(item.name); // root paths
+        }
+      };
+    }
+
+    container.appendChild(div);
   });
 }
 
 function selectDir(path) {
-  document.getElementById(`dir_${currentDirIndex}`).value = path;
-  closeDirBrowser();
+  // Legacy function, not used in new implementation
 }
 
 // ======= APPLICATION CHANGE HANDLER =======
@@ -2402,11 +2617,44 @@ function handleAppChange(app, container) {
     dynamicContainer.innerHTML = `
       <h4 style="margin: 20px 0 10px 0; font-size: 14px; color: #666; font-weight: 600;">HMMER Settings</h4>
 
-      <label style="display: block; margin-bottom: 8px; font-weight: 600; font-size: 12px; color: #444;">HMM File (.hmm)</label>
-      <input type="text" name="hmm_file" placeholder="/path/globins4.hmm" style="width:100%; padding:10px; border:1px solid #ddd; border-radius:4px; margin-bottom: 15px;">
+      <label style="display: block; margin-bottom: 8px; font-weight: 600; font-size: 12px; color: #444;">Input Sequence Alignment File</label>
+      <div style="display:flex; gap:8px; align-items:center; margin-bottom:15px;">
+        <input type="text" id="alignment_file_field" name="alignment_file" placeholder="/path/to/alignment.sto" style="flex:1; padding:10px; border:1px solid #ddd; border-radius:4px;">
+        <button type="button" onclick="openFileBrowser('alignment_file_field')" style="padding:8px 12px; background:#4f46e5; color:white; border:none; border-radius:4px; cursor:pointer;">Browse</button>
+      </div>
 
-      <label style="display: block; margin-bottom: 8px; font-weight: 600; font-size: 12px; color: #444;">FASTA File (.fa)</label>
-      <input type="text" name="fasta_file" placeholder="/path/globins45.fa" style="width:100%; padding:10px; border:1px solid #ddd; border-radius:4px; margin-bottom: 15px;">
+      <label style="display: block; margin-bottom: 8px; font-weight: 600; font-size: 12px; color: #444;">Output HMM Filename</label>
+      <input type="text" name="output_hmm" placeholder="model.hmm" style="width:100%; padding:10px; border:1px solid #ddd; border-radius:4px; margin-bottom: 15px;">
+
+      <label style="display: block; margin-bottom: 8px; font-weight: 600; font-size: 12px; color: #444;">HMM File Status</label>
+      <input type="text" name="hmm_status" placeholder="create new" style="width:100%; padding:10px; border:1px solid #ddd; border-radius:4px; margin-bottom: 15px;">
+
+      <label style="display: block; margin-bottom: 8px; font-weight: 600; font-size: 12px; color: #444;">Hmmbuild Algorithm</label>
+      <input type="text" name="hmm_algorithm" placeholder="--amino" style="width:100%; padding:10px; border:1px solid #ddd; border-radius:4px; margin-bottom: 15px;">
+
+      <label style="display: block; margin-bottom: 8px; font-weight: 600; font-size: 12px; color: #444;">Sequence Database</label>
+      <div style="display:flex; gap:8px; align-items:center; margin-bottom:15px;">
+        <input type="text" id="sequence_database_field" name="sequence_database" placeholder="/path/to/db.fa" style="flex:1; padding:10px; border:1px solid #ddd; border-radius:4px;">
+        <button type="button" onclick="openFileBrowser('sequence_database_field')" style="padding:8px 12px; background:#4f46e5; color:white; border:none; border-radius:4px; cursor:pointer;">Browse</button>
+      </div>
+
+      <label style="display: block; margin-bottom: 8px; font-weight: 600; font-size: 12px; color: #444;">E-Value</label>
+      <input type="text" name="evalue" placeholder="1e-5" style="width:100%; padding:10px; border:1px solid #ddd; border-radius:4px; margin-bottom: 15px;">
+
+      <label style="display: block; margin-bottom: 8px; font-weight: 600; font-size: 12px; color: #444;">Bit Score</label>
+      <input type="text" name="bit_score" placeholder="50" style="width:100%; padding:10px; border:1px solid #ddd; border-radius:4px; margin-bottom: 15px;">
+
+      <label style="display: block; margin-bottom: 8px; font-weight: 600; font-size: 12px; color: #444;">Log FileName</label>
+      <input type="text" name="log_file" placeholder="hmmsearch.log" style="width:100%; padding:10px; border:1px solid #ddd; border-radius:4px; margin-bottom: 15px;">
+
+      <label style="display: block; margin-bottom: 8px; font-weight: 600; font-size: 12px; color: #444;">Number of Nodes</label>
+      <input type="text" name="nodes" placeholder="1" style="width:100%; padding:10px; border:1px solid #ddd; border-radius:4px; margin-bottom: 15px;">
+
+      <label style="display: block; margin-bottom: 8px; font-weight: 600; font-size: 12px; color: #444;">Processors Per Node</label>
+      <input type="text" name="taskspernode" placeholder="2" style="width:100%; padding:10px; border:1px solid #ddd; border-radius:4px; margin-bottom: 15px;">
+
+      <label style="display: block; margin-bottom: 8px; font-weight: 600; font-size: 12px; color: #444;">Output Directory</label>
+      <input type="text" name="workdir" placeholder="/path/to/output" style="width:100%; padding:10px; border:1px solid #ddd; border-radius:4px; margin-bottom: 15px;">
     `;
   } else if (app === 'GROMACS') {
     dynamicContainer.innerHTML = `
@@ -2458,6 +2706,46 @@ function handleAppChange(app, container) {
 
       <label style="display: block; margin-bottom: 8px; font-weight: 600; font-size: 12px; color: #444;">FASTA File (.fa)</label>
       <input type="text" name="fasta_file" placeholder="/path/globins45.fa" style="width:100%; padding:10px; border:1px solid #ddd; border-radius:4px; margin-bottom: 15px;">
+    `;
+  } else if (app === 'MEME') {
+    dynamicContainer.innerHTML = `
+      <h4 style="margin: 20px 0 10px 0; font-size: 14px; color: #666; font-weight: 600;">MEME Settings</h4>
+
+      <label style="display: block; margin-bottom: 8px; font-weight: 600; font-size: 12px; color: #444;">Sequence File</label>
+      <input type="text" name="sequence_file" placeholder="/path/to/sequence.fasta" style="width:100%; padding:10px; border:1px solid #ddd; border-radius:4px; margin-bottom: 15px;">
+
+      <label style="display: block; margin-bottom: 8px; font-weight: 600; font-size: 12px; color: #444;">Output Directory</label>
+      <input type="text" name="output_dir" placeholder="/path/to/meme_out" style="width:100%; padding:10px; border:1px solid #ddd; border-radius:4px; margin-bottom: 15px;">
+
+      <label style="display: block; margin-bottom: 8px; font-weight: 600; font-size: 12px; color: #444;">Output Format</label>
+      <input type="text" name="output_format" placeholder="HTML" style="width:100%; padding:10px; border:1px solid #ddd; border-radius:4px; margin-bottom: 15px;">
+
+      <label style="display: block; margin-bottom: 8px; font-weight: 600; font-size: 12px; color: #444;">Minimum Sites</label>
+      <input type="text" name="min_sites" placeholder="2" style="width:100%; padding:10px; border:1px solid #ddd; border-radius:4px; margin-bottom: 15px;">
+
+      <label style="display: block; margin-bottom: 8px; font-weight: 600; font-size: 12px; color: #444;">E-Value Threshold</label>
+      <input type="text" name="evalue_threshold" placeholder="0.05" style="width:100%; padding:10px; border:1px solid #ddd; border-radius:4px; margin-bottom: 15px;">
+
+      <label style="display: block; margin-bottom: 8px; font-weight: 600; font-size: 12px; color: #444;">Maximum Sites</label>
+      <input type="text" name="max_sites" placeholder="17" style="width:100%; padding:10px; border:1px solid #ddd; border-radius:4px; margin-bottom: 15px;">
+
+      <label style="display: block; margin-bottom: 8px; font-weight: 600; font-size: 12px; color: #444;">Minimum Width</label>
+      <input type="text" name="min_width" placeholder="6" style="width:100%; padding:10px; border:1px solid #ddd; border-radius:4px; margin-bottom: 15px;">
+
+      <label style="display: block; margin-bottom: 8px; font-weight: 600; font-size: 12px; color: #444;">Maximum Width</label>
+      <input type="text" name="max_width" placeholder="50" style="width:100%; padding:10px; border:1px solid #ddd; border-radius:4px; margin-bottom: 15px;">
+
+      <label style="display: block; margin-bottom: 8px; font-weight: 600; font-size: 12px; color: #444;">Maximum Motifs</label>
+      <input type="text" name="max_motifs" placeholder="3" style="width:100%; padding:10px; border:1px solid #ddd; border-radius:4px; margin-bottom: 15px;">
+
+      <label style="display: block; margin-bottom: 8px; font-weight: 600; font-size: 12px; color: #444;">Negative Sequence File</label>
+      <input type="text" name="negative_file" placeholder="/path/to/negative.fasta" style="width:100%; padding:10px; border:1px solid #ddd; border-radius:4px; margin-bottom: 15px;">
+
+      <label style="display: block; margin-bottom: 8px; font-weight: 600; font-size: 12px; color: #444;">Background Markov Model</label>
+      <input type="text" name="background_model" placeholder="/path/to/background.model" style="width:100%; padding:10px; border:1px solid #ddd; border-radius:4px; margin-bottom: 15px;">
+
+      <label style="display: block; margin-bottom: 8px; font-weight: 600; font-size: 12px; color: #444;">DNA Search</label>
+      <input type="text" name="dna_search" placeholder="DNA" style="width:100%; padding:10px; border:1px solid #ddd; border-radius:4px; margin-bottom: 15px;">
     `;
   } else if (app === 'MUMmer') {
     dynamicContainer.innerHTML = `
