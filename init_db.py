@@ -8,7 +8,7 @@ def init_db():
         db = MySQLdb.connect(
             host="localhost",
             user="root",
-            passwd="root"
+            passwd="Pranav4@"
         )
         cursor = db.cursor()
         

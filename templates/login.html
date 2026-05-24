@@ -1,0 +1,41 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Login | Form Builder</title>
+  <link rel="stylesheet" href="/static/style.css" />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&display=swap" rel="stylesheet">
+</head>
+
+<body class="auth-page">
+  <div class="auth-card">
+    <h1>Login</h1>
+    {% if error %}
+    <div class="alert alert-error">{{ error }}</div>
+    {% endif %}
+    <form method="post" action="/login">
+      <label>Username or Email</label>
+      <input name="username" type="text" placeholder="Enter your username or email" required />
+      <label>Password</label>
+      <input name="password" type="password" placeholder="Enter your password" required />
+      <button type="submit" class="btn btn-primary">Sign In</button>
+    </form>
+    <div class="auth-links" style="display:flex; justify-content:space-between; margin-top:12px; font-size:14px;">
+      <a href="/forgot-username">Forgot username?</a>
+      <a href="/forgot-password">Forgot password?</a>
+    </div>
+    {% if auth_mode == 'local' %}
+    <p class="auth-footer">Don’t have an account? <a href="/register">Create one</a>.</p>
+    {% elif auth_mode == 'pam' %}
+    <p class="auth-footer">Use your cluster username and password to sign in.</p>
+    {% elif auth_mode == 'ldap' %}
+    <p class="auth-footer">Use your LDAP username/email and password to sign in.</p>
+    {% else %}
+    <p class="auth-footer">Don’t have an account? <a href="/register">Create one</a>.</p>
+    {% endif %}
+  </div>
+</body>
+
+</html>

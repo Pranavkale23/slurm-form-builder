@@ -14,6 +14,9 @@ const APP_CONFIG = window.APP_CONFIG || {};
 const APPLICATION_GROUPS = window.APPLICATION_GROUPS || {};
 let selectedFieldIndex = null;
 let jobsRefreshTimer = null;
+let autoRefreshEnabled = false;
+let currentDirIndex = null;
+let currentFileFieldId = null;
 
 const CLUSTER_OPTIONS = {
   partitions: [],
@@ -53,25 +56,15 @@ function applyClusterOptionsToSchema(targetSchema) {
   });
 }
 
-function getTemplateStorage() {
-  const store = window.localStorage.getItem('formBuilderTemplates');
-  if (!store) return {};
-  try {
-    return JSON.parse(store);
-  } catch (error) {
-    console.warn('Invalid stored templates, resetting local cache.', error);
-    window.localStorage.removeItem('formBuilderTemplates');
-    return {};
-  }
-}
-
-async function getServerTemplates() {
+async function fetchTemplates() {
   try {
     const response = await fetch('/templates');
     if (!response.ok) return [];
-    return await response.json();
+    const result = await response.json();
+    if (!Array.isArray(result)) return [];
+    return result;
   } catch (error) {
-    console.warn('Unable to fetch server templates:', error);
+    console.warn('Unable to fetch templates:', error);
     return [];
   }
 }
@@ -79,67 +72,57 @@ async function getServerTemplates() {
 async function saveTemplate() {
   const name = prompt('Template name');
   if (!name) return;
-  const templates = getTemplateStorage();
-  templates[name] = schema;
-  window.localStorage.setItem('formBuilderTemplates', JSON.stringify(templates));
-  window.localStorage.setItem('formBuilderLastTemplate', name);
 
   try {
-    await fetch('/templates', {
+    const response = await fetch('/templates', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ name, schema })
     });
+    const result = await response.json();
+    if (!response.ok) {
+      throw new Error(result.error || 'Unable to save template');
+    }
+    alert(`Template '${name}' saved.`);
+    await updateTemplateManager();
   } catch (error) {
-    console.warn('Server save failed, but template was saved locally.', error);
+    console.warn(error);
+    alert(`Template '${name}' could not be saved.`);
   }
-
-  alert(`Template '${name}' saved.`);
 }
 
 async function loadTemplate() {
-  let templates = getTemplateStorage();
-  let names = Object.keys(templates);
-
-  if (!names.length) {
-    const serverTemplates = await getServerTemplates();
-    serverTemplates.forEach(t => {
-      templates[t.name] = t.schema;
-    });
-    window.localStorage.setItem('formBuilderTemplates', JSON.stringify(templates));
-    names = Object.keys(templates);
-  }
-
-  if (!names.length) {
+  const templates = await fetchTemplates();
+  if (!templates.length) {
     alert('No templates saved yet.');
     return;
   }
 
-  const name = prompt('Enter template name to load:\n' + names.join('\n'));
-  if (!name || !templates[name]) {
+  const name = prompt('Enter template name to load:\n' + templates.map(t => t.name).join('\n'));
+  const template = templates.find(t => t.name === name);
+  if (!template) {
     alert('Template not found.');
     return;
   }
 
-  schema = templates[name];
+  schema = template.schema;
   applyClusterOptionsToSchema(schema);
-  window.localStorage.setItem('formBuilderLastTemplate', name);
   renderBuilder();
   alert(`Loaded template '${name}'.`);
 }
 
 async function renameTemplate() {
-  let templates = getTemplateStorage();
-  const names = Object.keys(templates);
-
-  if (!names.length) {
-    const serverTemplates = await getServerTemplates();
-    serverTemplates.forEach(t => { templates[t.name] = t.schema; });
-    window.localStorage.setItem('formBuilderTemplates', JSON.stringify(templates));
+  const templates = await fetchTemplates();
+  if (!templates.length) {
+    alert('No templates available to rename.');
+    return;
   }
 
-  const oldName = prompt('Enter current template name:\n' + Object.keys(templates).join('\n'));
-  if (!oldName || !templates[oldName]) {
+  const oldName = prompt('Enter current template name:\n' + templates.map(t => t.name).join('\n'));
+  if (!oldName) return;
+
+  const existing = templates.find(t => t.name === oldName);
+  if (!existing) {
     alert('Template not found.');
     return;
   }
@@ -149,35 +132,116 @@ async function renameTemplate() {
     alert('Rename cancelled.');
     return;
   }
-  if (templates[newName]) {
-    const overwrite = confirm(`Template '${newName}' already exists. Overwrite?`);
-    if (!overwrite) return;
-  }
-
-  templates[newName] = templates[oldName];
-  delete templates[oldName];
-  window.localStorage.setItem('formBuilderTemplates', JSON.stringify(templates));
-
-  if (window.localStorage.getItem('formBuilderLastTemplate') === oldName) {
-    window.localStorage.setItem('formBuilderLastTemplate', newName);
-  }
 
   try {
-    const renameResponse = await fetch('/templates/rename', {
+    const response = await fetch('/templates/rename', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ old_name: oldName, new_name: newName })
     });
-
-    if (!renameResponse.ok) {
-      const errorPayload = await renameResponse.json().catch(() => ({}));
-      throw new Error(errorPayload.error || 'Server rename failed');
+    const result = await response.json();
+    if (!response.ok) {
+      throw new Error(result.error || 'Rename failed');
     }
+    alert(`Template renamed from '${oldName}' to '${newName}'.`);
+    await updateTemplateManager();
   } catch (error) {
-    console.warn('Server rename failed, local copy renamed only.', error);
+    console.warn(error);
+    alert('Template rename failed.');
+  }
+}
+
+async function deleteTemplate(name) {
+  if (!confirm(`Delete template '${name}'?`)) return;
+
+  try {
+    const response = await fetch('/templates/delete', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name })
+    });
+    const result = await response.json();
+    if (!response.ok) {
+      throw new Error(result.error || 'Delete failed');
+    }
+    await updateTemplateManager();
+    alert(`Template '${name}' deleted.`);
+  } catch (error) {
+    console.warn(error);
+    alert('Unable to delete template.');
+  }
+}
+
+async function openTemplateManager() {
+  document.getElementById('template-manager-modal').style.display = 'flex';
+  await updateTemplateManager();
+}
+
+function closeTemplateManager() {
+  document.getElementById('template-manager-modal').style.display = 'none';
+}
+
+async function updateTemplateManager() {
+  const templateList = document.getElementById('template-manager-list');
+  const templates = await fetchTemplates();
+  if (!templates.length) {
+    templateList.innerHTML = '<div class="empty-state">No saved templates yet. Use Save Template to create one.</div>';
+    return;
   }
 
-  alert(`Template renamed from '${oldName}' to '${newName}'.`);
+  templateList.innerHTML = templates.map(template => {
+    const jsonPreview = JSON.stringify(template.schema || {}, null, 2).slice(0, 200);
+    return `
+      <div class="template-card">
+        <div style="display:flex; justify-content:space-between; align-items:center; gap:10px; flex-wrap:wrap;">
+          <h4>${template.name}</h4>
+          <div class="template-actions">
+            <button class="btn btn-secondary" onclick="loadTemplateByName('${template.name.replace(/'/g, "\\'")}')">Load</button>
+            <button class="btn btn-warning" onclick="renameTemplateByName('${template.name.replace(/'/g, "\\'")}')">Rename</button>
+            <button class="btn btn-danger" onclick="deleteTemplate('${template.name.replace(/'/g, "\\'")}')">Delete</button>
+          </div>
+        </div>
+        <pre style="max-height:100px; overflow:auto; background:#fff; border:1px solid #e2e8f0; padding:12px; border-radius:10px;">${jsonPreview}${jsonPreview.length === 200 ? '...' : ''}</pre>
+      </div>
+    `;
+  }).join('');
+}
+
+async function loadTemplateByName(name) {
+  const templates = await fetchTemplates();
+  const template = templates.find(t => t.name === name);
+  if (!template) {
+    alert('Template not found.');
+    return;
+  }
+  schema = template.schema;
+  applyClusterOptionsToSchema(schema);
+  renderBuilder();
+  closeTemplateManager();
+  alert(`Loaded template '${name}'.`);
+}
+
+async function renameTemplateByName(oldName) {
+  const newName = prompt('Enter new template name:', oldName);
+  if (!newName || newName === oldName) {
+    return;
+  }
+  try {
+    const response = await fetch('/templates/rename', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ old_name: oldName, new_name: newName })
+    });
+    const result = await response.json();
+    if (!response.ok) {
+      throw new Error(result.error || 'Rename failed');
+    }
+    await updateTemplateManager();
+    alert(`Template renamed from '${oldName}' to '${newName}'.`);
+  } catch (error) {
+    console.warn(error);
+    alert('Template rename failed.');
+  }
 }
 
 function renderBuilder() {
@@ -194,47 +258,8 @@ function renderBuilder() {
 
 // ======= INITIALIZATION =======
 async function init() {
-  const canvas = document.getElementById("canvas");
-  let loaded = false;
-
   await loadClusterOptions();
-
-  try {
-    const response = await fetch(`/get-form?t=${Date.now()}`);
-    if (response.ok) {
-      const data = await response.json();
-      if (data && data.fields && data.fields.length) {
-        schema.fields = data.fields;
-        schema.settings = data.settings || schema.settings;
-        applyClusterOptionsToSchema(schema);
-        canvas.innerHTML = "";
-        schema.fields.forEach((f, i) => {
-          const wrapper = document.createElement("div");
-          wrapper.className = "form-element-wrapper";
-          canvas.appendChild(wrapper);
-          renderField(wrapper, f, i);
-        });
-        loaded = true;
-      }
-    }
-  } catch (error) {
-    console.log("No saved form found or error fetching form.");
-  }
-
-  if (!loaded) {
-    const lastName = window.localStorage.getItem('formBuilderLastTemplate');
-    const templates = getTemplateStorage();
-    if (lastName && templates[lastName]) {
-      schema = templates[lastName];
-      applyClusterOptionsToSchema(schema);
-      renderBuilder();
-      loaded = true;
-    }
-  }
-
-  if (!loaded) {
-    applyGlobalStyles();
-  }
+  applyGlobalStyles();
 }
 init();
 
@@ -498,10 +523,10 @@ new Sortable(document.getElementById("canvas"), {
       field.placeholder = "--interleave=all";
     }
 
-    if (type === "hint") {
-      field.label = "SLURM Hint";
-      field.placeholder = "compute_bound / memory_bound";
+    if (type === "select" || type === "radio" || type === "checkbox") {
+      field.options = ["Option 1", "Option 2", "Option 3"];
     }
+
     schema.fields.push(field);
     const index = schema.fields.length - 1;
 
@@ -550,26 +575,16 @@ function renderField(item, field, index) {
     `;
     html = `<div class="richtext-box" contenteditable="true" style="${rtStyle}">${field.content}</div>`;
   } else if (field.type === "application") {
+    let optGroups = Object.entries(APPLICATION_GROUPS).map(([group, apps]) => {
+      return `<optgroup label="${group}">${apps.map(app => `<option value="${app}">${app}</option>`).join('')}</optgroup>`;
+    }).join('');
+    
     html = `
       <div style="${baseStyle}">
         <label>Select Application</label>
         <select name="application" onchange="handleAppChange(this.value, this.parentElement)" style="width:100%; padding:10px; border:1px solid #ddd; border-radius:4px;">
           <option value="">Select Application</option>
-          <optgroup label="Bioinformatics">
-            <option value="MUMmer">MUMmer</option>
-            <option value="HMMER">HMMER</option>
-          </optgroup>
-          <optgroup label="Molecular Dynamics">
-            <option value="GROMACS">GROMACS</option>
-            <option value="LAMMPS">LAMMPS</option>
-            <option value="NAMD">NAMD</option>
-          </optgroup>
-          <optgroup label="CFD">
-            <option value="OpenFOAM">OpenFOAM</option>
-          </optgroup>
-          <optgroup label="Weather">
-            <option value="WRF-ARW">WRF-ARW</option>
-          </optgroup>
+          ${optGroups}
         </select>
         <div id="app-dynamic-fields" style="margin-top: 20px;"></div>
       </div>
@@ -618,28 +633,28 @@ function renderField(item, field, index) {
     }
   } else if (
     [
-        // ===== BASIC =====
-        "jobname", "account", "partition", "qos",
-        "nodes", "ntasks", "ntasks_per_node", "cpus_per_task",
-        "gpus", "memory", "walltime",
-        "output", "error", "command",
+      // ===== BASIC =====
+      "jobname", "account", "partition", "qos",
+      "nodes", "ntasks", "ntasks_per_node", "cpus_per_task",
+      "gpus", "memory", "walltime",
+      "output", "error", "command",
 
-        // ===== ADVANCED =====
-        "dependency", "array", "constraint", "nodelist",
-        "exclusive", "workdir", "email",
+      // ===== ADVANCED =====
+      "dependency", "array", "constraint", "nodelist",
+      "exclusive", "workdir", "email",
 
-        // ===== ENVIRONMENT =====
-        "modules", "env", "source", "ulimit",
+      // ===== ENVIRONMENT =====
+      "modules", "env", "source", "ulimit",
 
-        // ===== PERFORMANCE =====
-        "cpu_bind", "gpu_bind", "numa", "hint"
+      // ===== PERFORMANCE =====
+      "cpu_bind", "gpu_bind", "numa", "hint"
     ].includes(field.type)
-) {
+  ) {
 
     // ===== DROPDOWNS =====
     if (["partition", "qos", "exclusive"].includes(field.type)) {
 
-        html = `
+      html = `
         <div style="${baseStyle}">
             <select style="width:100%; padding:10px; border:1px solid #ddd; border-radius:4px;">
                 <option value="">Select an option</option>
@@ -651,11 +666,11 @@ function renderField(item, field, index) {
 
     // ===== NUMBER INPUTS =====
     else if (
-        ["nodes", "ntasks", "ntasks_per_node", "cpus_per_task", "gpus", "memory"]
-            .includes(field.type)
+      ["nodes", "ntasks", "ntasks_per_node", "cpus_per_task", "gpus", "memory"]
+        .includes(field.type)
     ) {
 
-        html = `
+      html = `
         <div style="${baseStyle}">
             <input type="number"
                 placeholder="${field.placeholder || ''}"
@@ -668,7 +683,7 @@ function renderField(item, field, index) {
     // ===== WALLTIME =====
     else if (field.type === "walltime") {
 
-        html = `
+      html = `
         <div style="${baseStyle}">
             <input type="text"
                 placeholder="HH:MM:SS"
@@ -680,7 +695,7 @@ function renderField(item, field, index) {
     // ===== MODULES (SPECIAL UX) =====
     else if (field.type === "modules") {
 
-        html = `
+      html = `
         <div style="${baseStyle}">
             <input type="text"
                 placeholder="e.g. gcc/10.2.0 openmpi/4.0.5"
@@ -692,7 +707,7 @@ function renderField(item, field, index) {
     // ===== DEFAULT TEXT INPUT =====
     else {
 
-        html = `
+      html = `
         <div style="${baseStyle}">
             <input type="text"
                 placeholder="${field.placeholder || ''}"
@@ -703,7 +718,7 @@ function renderField(item, field, index) {
 
     // ===== SCRIPT BLOCK (TEXTAREA) =====
     if (field.type === "script_block") {
-        html = `
+      html = `
         <div style="${baseStyle}">
             <textarea
                 placeholder="${field.placeholder || ''}"
@@ -1570,8 +1585,11 @@ function previewForm() {
     previewDiv.style.backgroundSize = schema.settings.backgroundSize || "cover";
     previewDiv.style.backgroundPosition = "center";
     previewDiv.style.backgroundAttachment = "fixed";
-  } else {
+  } else if (schema.settings.backgroundColor && schema.settings.backgroundColor !== '#f8fafc' && schema.settings.backgroundColor !== 'transparent') {
     previewDiv.style.backgroundColor = schema.settings.backgroundColor;
+    previewDiv.style.backgroundImage = "none";
+  } else {
+    previewDiv.style.backgroundColor = "transparent";
     previewDiv.style.backgroundImage = "none";
   }
 
@@ -1608,6 +1626,7 @@ function previewForm() {
 
   const formContainer = document.createElement("div");
   formContainer.id = "form-preview-container";
+  formContainer.className = "render-card";
   formContainer.style.transition = "all 0.3s ease";
   formContainer.style.margin = "0 auto";
   formContainer.style.width = currentDevice.width;
@@ -1616,13 +1635,10 @@ function previewForm() {
     formContainer.style.backgroundImage = `url(${schema.settings.backgroundImage})`;
     formContainer.style.backgroundSize = schema.settings.backgroundSize || "cover";
     formContainer.style.backgroundPosition = "center";
-  } else {
-    formContainer.style.backgroundColor = schema.settings.cardColor || "#ffffff";
+  } else if (schema.settings.cardColor && schema.settings.cardColor !== '#ffffff') {
+    formContainer.style.backgroundColor = schema.settings.cardColor;
   }
   formContainer.style.padding = currentDevice.padding;
-  formContainer.style.borderRadius = "12px";
-  formContainer.style.border = "2px solid #ddd";
-  formContainer.style.boxShadow = "0 4px 6px rgba(0,0,0,0.1)";
   formContainer.style.overflowX = "auto";
 
   const updateFormStyles = () => {
@@ -2004,13 +2020,22 @@ function previewForm() {
 
       // Show generated script
       const scriptBox = document.getElementById("generatedScript");
-      if (scriptBox) scriptBox.innerText = result.script;
+      if (scriptBox) scriptBox.innerText = result.script || result.message || '';
 
       // Store last submission script globally
-      window.lastSubmissionData = result.script;
+      window.lastSubmissionData = result.script || result.message || '';
 
     } else {
-      alert("Submission failed");
+      let errorText = 'Submission failed';
+      try {
+        const err = await res.json();
+        if (err && err.error) {
+          errorText += ': ' + err.error;
+        }
+      } catch (_e) {
+        // ignore parse failures
+      }
+      alert(errorText);
     }
   };
 
@@ -2065,6 +2090,14 @@ function showTab(tabId) {
 
 function openDirBrowser(index) {
   currentDirIndex = index;
+  currentFileFieldId = null;
+  loadDirectory(".");
+  document.getElementById("dirBrowser").style.display = "block";
+}
+
+function openFileBrowser(fieldId) {
+  currentFileFieldId = fieldId;
+  currentDirIndex = null;
   loadDirectory(".");
   document.getElementById("dirBrowser").style.display = "block";
 }
@@ -2087,6 +2120,16 @@ function copyLink() {
     }
   });
 }
+
+function activateTabFromUrl() {
+  const params = new URLSearchParams(window.location.search);
+  const tab = params.get('tab');
+  if (tab && ['build', 'share', 'result', 'jobs'].includes(tab)) {
+    showTab(tab);
+  }
+}
+
+window.addEventListener('DOMContentLoaded', activateTabFromUrl);
 
 async function suggestModules(input, index) {
   const query = input.value.toLowerCase();
@@ -2215,8 +2258,36 @@ async function loadJobs() {
 
   try {
     const res = await fetch('/jobs');
-    if (!res.ok) throw new Error('Failed to fetch jobs');
-    const jobs = await res.json();
+    let jobs = [];
+    if (res.ok) {
+      jobs = await res.json();
+    }
+
+    // Merge simulated jobs from localStorage
+    const localJobs = JSON.parse(localStorage.getItem("simulated_jobs") || "[]");
+    const now = new Date();
+
+    localJobs.forEach(job => {
+      const createdAt = new Date(job.created_at);
+      const elapsed = (now - createdAt) / 1000;
+
+      if (elapsed < 5) job.status = "PENDING";
+      else if (elapsed < 15) job.status = "RUNNING";
+      else job.status = "COMPLETED";
+
+      // Add fake directory/time info
+      job.location = "/simulated/cluster";
+      job.partition = job.partition || "simulated";
+      job.timelimit = "00:30:00";
+      job.timeleft = elapsed > 15 ? "00:00:00" : "00:25:00";
+      job.cancelable = job.status !== "COMPLETED";
+
+      // Update name if job_name exists
+      if (job.job_name) job.name = job.job_name;
+    });
+
+    // Combine and sort
+    jobs = [...localJobs, ...jobs].sort((a, b) => new Date(b.created_at) - new Date(a.created_at));
 
     if (!jobs || jobs.length === 0) {
       container.innerHTML = `
@@ -2236,6 +2307,7 @@ async function loadJobs() {
 
     statusBadge.innerText = `${total} jobs · ${running} running · ${pending} pending · ${completed} finished`;
 
+
     const tableHtml = `
       <div class="results-table-container">
         <table class="results-table jobs-table" style="width:100%; border-collapse:collapse;">
@@ -2247,21 +2319,27 @@ async function loadJobs() {
               <th>Partition</th>
               <th>Time Limit</th>
               <th>Time Left</th>
-              <th>Start Time</th>
               <th>Status</th>
+              <th>Resources</th>
               <th>Action</th>
             </tr>
           </thead>
           <tbody>
             ${jobs.map(job => {
-              const color = {
-                'RUNNING': '#22c55e',
-                'PENDING': '#f59e0b',
-                'COMPLETED': '#3b82f6',
-                'CANCELLED': '#ef4444',
-                'FAILED': '#ef4444'
-              }[job.status.toUpperCase()] || '#64748b';
-              return `
+      const color = {
+        'RUNNING': '#22c55e',
+        'PENDING': '#f59e0b',
+        'COMPLETED': '#3b82f6',
+        'CANCELLED': '#ef4444',
+        'FAILED': '#ef4444'
+      }[job.status.toUpperCase()] || '#64748b';
+
+      const resourceInfo = job.resource_usage || {};
+      const resourceDisplay = resourceInfo.elapsed ?
+        `Runtime: ${resourceInfo.elapsed}<br>Memory: ${resourceInfo.max_rss || 'N/A'}` :
+        'N/A';
+
+      return `
                 <tr data-status="${job.status.toLowerCase()}">
                   <td>${job.job_id || '-'}</td>
                   <td>${job.name || '-'}</td>
@@ -2269,14 +2347,14 @@ async function loadJobs() {
                   <td>${job.partition || '-'}</td>
                   <td>${job.timelimit || '-'}</td>
                   <td>${job.timeleft || '-'}</td>
-                  <td>${job.start_time || '-'}</td>
                   <td><span style="display:inline-flex; align-items:center; gap:6px; padding:6px 10px; border-radius:999px; font-weight:700; color:white; background:${color};">${job.status}</span></td>
+                  <td style="font-size:12px;">${resourceDisplay}</td>
                   <td style="display:flex; gap:8px; flex-wrap:wrap; align-items:center;">
                     <button onclick="showJobDetails('${job.job_id}')" style="padding:6px 10px; border:none; border-radius:6px; background:#2563eb; color:white; cursor:pointer;">Details</button>
                     ${job.cancelable ? `<button onclick="cancelJob('${job.job_id}')" style="padding:6px 10px; border:none; border-radius:6px; background:#dc2626; color:white; cursor:pointer;">Cancel</button>` : ''}
                   </td>
                 </tr>`;
-            }).join('')}
+    }).join('')}
           </tbody>
         </table>
       </div>`;
@@ -2286,6 +2364,30 @@ async function loadJobs() {
   } catch (error) {
     console.error('Error loading jobs:', error);
     container.innerHTML = `<div style="color:#ef4444; background:#fef2f2; padding:20px; border-radius:8px; text-align:center;">Unable to load job status. ${error.message}</div>`;
+  }
+}
+
+function toggleAutoRefresh() {
+  const btn = document.getElementById('auto-refresh-btn');
+  autoRefreshEnabled = !autoRefreshEnabled;
+
+  if (autoRefreshEnabled) {
+    btn.textContent = 'Auto Refresh: ON';
+    btn.style.background = '#22c55e';
+    btn.style.color = 'white';
+    jobsRefreshTimer = setInterval(() => {
+      if (document.getElementById('jobs').style.display !== 'none') {
+        loadJobs();
+      }
+    }, 30000); // Refresh every 30 seconds
+  } else {
+    btn.textContent = 'Auto Refresh: OFF';
+    btn.style.background = '#f3f4f6';
+    btn.style.color = '#374151';
+    if (jobsRefreshTimer) {
+      clearInterval(jobsRefreshTimer);
+      jobsRefreshTimer = null;
+    }
   }
 }
 
@@ -2328,67 +2430,233 @@ async function showJobDetails(jobId) {
 
   modal.style.display = 'flex';
 
-  try {
-    const res = await fetch(`/job-details?job_id=${encodeURIComponent(jobId)}`);
-    if (!res.ok) throw new Error('Failed to load details');
-    const data = await res.json();
+  let data;
+  const localJobs = JSON.parse(localStorage.getItem("simulated_jobs") || "[]");
+  const simJob = localJobs.find(j => j.job_id === jobId);
 
-    statusBadge.innerText = data.status || 'N/A';
-    badge.innerText = data.application ? `Application: ${data.application}` : 'Application unknown';
-    summary.innerHTML = `
+  if (simJob) {
+    const now = new Date();
+    const createdAt = new Date(simJob.created_at);
+    const elapsed = Math.floor((now - createdAt) / 1000);
+
+    if (elapsed < 5) simJob.status = "PENDING";
+    else if (elapsed < 15) simJob.status = "RUNNING";
+    else simJob.status = "COMPLETED";
+
+    data = {
+      job_id: simJob.job_id,
+      job_name: simJob.job_name,
+      status: simJob.status,
+      application: simJob.application,
+      partition: "simulated",
+      workdir: "/simulated/workdir",
+      input_file: "simulated_input.txt",
+      timeline: [
+        { state: "PENDING", time: simJob.created_at },
+        { state: "RUNNING", time: new Date(createdAt.getTime() + 5000).toISOString() },
+        { state: "COMPLETED", time: new Date(createdAt.getTime() + 15000).toISOString() }
+      ].filter(t => new Date(t.time) <= now),
+      submission_json: simJob.submission_json
+    };
+  } else {
+    try {
+      const res = await fetch(`/job-details?job_id=${encodeURIComponent(jobId)}`);
+      if (!res.ok) throw new Error('Failed to fetch details from server');
+      data = await res.json();
+    } catch (err) {
+      console.error(err);
+      statusBadge.innerText = 'Error';
+      badge.innerText = err.message;
+      return;
+    }
+  }
+
+
+  statusBadge.innerText = data.status || 'N/A';
+  badge.innerText = data.application ? `Application: ${data.application}` : 'Application unknown';
+  summary.innerHTML = `
       <div><strong>Name:</strong> ${data.job_name || 'N/A'}</div>
       <div><strong>Partition:</strong> ${data.partition || 'N/A'}</div>
       <div><strong>Workdir:</strong> ${data.workdir || 'N/A'}</div>
       <div><strong>Input file:</strong> ${data.input_file || 'N/A'}</div>
     `;
 
-    if (Array.isArray(data.timeline)) {
-      timeline.innerHTML = data.timeline.map(item => `<li><strong>${item.state}</strong> — ${item.time}</li>`).join('');
-    }
-
-    paths.innerText = `Output: ${data.output_path || 'N/A'}\nError: ${data.error_path || 'N/A'}\nScript: ${data.script_path || 'N/A'}`;
-    formBox.innerText = JSON.stringify(data.submission || {}, null, 2);
-    if (data.usage && data.usage.length) {
-      usage.innerText = data.usage.join('\n');
-    } else {
-      usage.innerText = 'Usage details unavailable or no cluster accounting data available.';
-    }
-  } catch (err) {
-    statusBadge.innerText = 'Error';
-    badge.innerText = err.message;
+  if (Array.isArray(data.timeline)) {
+    timeline.innerHTML = data.timeline.map(item => `<li><strong>${item.state}</strong> — ${item.time}</li>`).join('');
   }
+
+  paths.innerText = `Output: ${data.output_path || 'N/A'}\nError: ${data.error_path || 'N/A'}\nScript: ${data.script_path || 'N/A'}`;
+
+  // Add download buttons
+  const downloadsDiv = document.getElementById('job-details-downloads');
+  downloadsDiv.innerHTML = '';
+  if (data.output_path) {
+    downloadsDiv.innerHTML += `<button onclick="downloadJobOutput('${jobId}', 'output')" style="padding:8px 12px; border:1px solid #d1d5db; border-radius:6px; background:#2563eb; color:white; cursor:pointer;">Download Output</button>`;
+  }
+  if (data.error_path) {
+    downloadsDiv.innerHTML += `<button onclick="downloadJobOutput('${jobId}', 'error')" style="padding:8px 12px; border:1px solid #d1d5db; border-radius:6px; background:#dc2626; color:white; cursor:pointer;">Download Error</button>`;
+  }
+
+  // Display resource usage summary
+  const resourceSummary = document.getElementById('job-details-resource-summary');
+  if (data.resource_usage && Object.keys(data.resource_usage).length > 0) {
+    const usage = data.resource_usage;
+    resourceSummary.innerHTML = `
+        <div style="background:#f0f9ff; border:1px solid #0ea5e9; border-radius:8px; padding:12px;">
+          <h4 style="margin:0 0 8px 0; color:#0c4a6e; font-size:14px;">Runtime</h4>
+          <div style="font-size:18px; font-weight:600; color:#0c4a6e;">${usage.elapsed_time || 'N/A'}</div>
+        </div>
+        <div style="background:#fef3c7; border:1px solid #f59e0b; border-radius:8px; padding:12px;">
+          <h4 style="margin:0 0 8px 0; color:#92400e; font-size:14px;">Peak Memory</h4>
+          <div style="font-size:18px; font-weight:600; color:#92400e;">${usage.max_rss || 'N/A'}</div>
+        </div>
+        <div style="background:#f0fdf4; border:1px solid #22c55e; border-radius:8px; padding:12px;">
+          <h4 style="margin:0 0 8px 0; color:#166534; font-size:14px;">CPU Time</h4>
+          <div style="font-size:18px; font-weight:600; color:#166534;">${usage.cpu_time || 'N/A'}</div>
+        </div>
+        <div style="background:#fef2f2; border:1px solid #ef4444; border-radius:8px; padding:12px;">
+          <h4 style="margin:0 0 8px 0; color:#991b1b; font-size:14px;">Resources</h4>
+          <div style="font-size:14px; color:#991b1b;">${usage.allocated_tres || 'N/A'}</div>
+        </div>
+      `;
+  } else {
+    resourceSummary.innerHTML = '<div style="grid-column: span 4; text-align: center; color: #64748b; padding: 20px;">Resource usage data not available yet</div>';
+  }
+
+  if (data.usage && data.usage.length) {
+    usage.innerText = data.usage.map(u => JSON.stringify(u, null, 2)).join('\n\n');
+  } else {
+    usage.innerText = 'Detailed usage statistics will appear here once the job completes.';
+  }
+
 }
 
 function closeJobDetails() {
   document.getElementById('job-details-modal').style.display = 'none';
 }
 
+async function downloadJobOutput(jobId, type) {
+  try {
+    const response = await fetch(`/download-output?job_id=${encodeURIComponent(jobId)}&type=${type}`);
+    if (!response.ok) {
+      const error = await response.json();
+      alert(`Download failed: ${error.error}`);
+      return;
+    }
+
+    const blob = await response.blob();
+    const url = window.URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `job_${jobId}_${type}.txt`;
+    document.body.appendChild(a);
+    a.click();
+    window.URL.revokeObjectURL(url);
+    document.body.removeChild(a);
+  } catch (error) {
+    alert(`Download failed: ${error.message}`);
+  }
+}
+
+// Clean up auto-refresh on page unload
+window.addEventListener('beforeunload', () => {
+  if (jobsRefreshTimer) {
+    clearInterval(jobsRefreshTimer);
+  }
+});
+
 async function loadDirectory(path) {
   const res = await fetch(`/list-dir?path=${encodeURIComponent(path)}`);
   const data = await res.json();
 
-  currentPath = data.current_path;
-
   const container = document.getElementById("dirList");
-  container.innerHTML = `<div><b>${currentPath}</b></div>`;
+  container.innerHTML = "";
 
-  if (currentPath !== "/") {
-    container.innerHTML += `<div onclick="loadDirectory('..')" style="cursor:pointer;">⬅️ ..</div>`;
+  // Show current path
+  const header = document.createElement("div");
+  const modeText = currentFileFieldId !== null ? "Select File" : "Select Directory";
+  header.innerHTML = `<b>${modeText} - Path:</b> ${data.current_path}`;
+  header.style.marginBottom = "10px";
+  container.appendChild(header);
+
+  // Back button
+  if (path && path !== "root") {
+    const backBtn = document.createElement("button");
+    backBtn.innerText = "⬅ Back";
+    backBtn.onclick = () => {
+      const parent = path.substring(0, path.lastIndexOf('/')) || "";
+      loadDirectory(parent);
+    };
+    backBtn.style.cssText = "padding:8px 12px; margin-bottom:10px; background:#f1f5f9; border:1px solid #ddd; border-radius:4px; cursor:pointer;";
+    container.appendChild(backBtn);
   }
 
+  // List directories and files
   data.items.forEach(item => {
-    container.innerHTML += `
-      <div onclick="${item.is_dir ? `loadDirectory('${currentPath}/${item.name}')` : `selectDir('${currentPath}')`}"
-           style="cursor:pointer; padding:5px;">
-        ${item.is_dir ? '📁' : '📄'} ${item.name}
-      </div>
-    `;
+    const div = document.createElement("div");
+    div.style.cssText = "cursor:pointer; padding:8px; margin:2px 0; border:1px solid #e2e8f0; border-radius:4px; display:flex; justify-content:space-between; align-items:center;";
+
+    const nameSpan = document.createElement("span");
+    if (item.is_dir) {
+      nameSpan.innerText = "📁 " + item.name;
+    } else {
+      nameSpan.innerText = "📄 " + item.name;
+    }
+    div.appendChild(nameSpan);
+
+    // Select button
+    const selectBtn = document.createElement("button");
+    if (currentFileFieldId !== null) {
+      // File selection mode
+      if (item.is_dir) {
+        selectBtn.innerText = "Open";
+        selectBtn.onclick = (e) => {
+          e.stopPropagation();
+          loadDirectory(item.path);
+        };
+      } else {
+        selectBtn.innerText = "Select";
+        selectBtn.onclick = (e) => {
+          e.stopPropagation();
+          const inputFileField = document.getElementById(currentFileFieldId);
+          if (inputFileField) {
+            inputFileField.value = item.path;
+          }
+          closeDirBrowser();
+        };
+      }
+    } else {
+      // Directory selection mode (for workdir)
+      selectBtn.innerText = "Select";
+      selectBtn.onclick = (e) => {
+        e.stopPropagation();
+        const workdirInput = document.getElementById(`dir_${currentDirIndex}`);
+        if (workdirInput) {
+          workdirInput.value = item.path || item.name;
+        }
+        closeDirBrowser();
+      };
+    }
+    selectBtn.style.cssText = "padding:4px 8px; background:#4f46e5; color:white; border:none; border-radius:4px; cursor:pointer;";
+    div.appendChild(selectBtn);
+
+    // Directory navigation
+    if (item.is_dir) {
+      div.onclick = () => {
+        if (item.path) {
+          loadDirectory(item.path);
+        } else {
+          loadDirectory(item.name); // root paths
+        }
+      };
+    }
+
+    container.appendChild(div);
   });
 }
 
 function selectDir(path) {
-  document.getElementById(`dir_${currentDirIndex}`).value = path;
-  closeDirBrowser();
+  // Legacy function, not used in new implementation
 }
 
 // ======= APPLICATION CHANGE HANDLER =======
@@ -2398,79 +2666,47 @@ function handleAppChange(app, container) {
 
   dynamicContainer.innerHTML = '';
 
-  if (app === 'HMMER') {
-    dynamicContainer.innerHTML = `
-      <h4 style="margin: 20px 0 10px 0; font-size: 14px; color: #666; font-weight: 600;">HMMER Settings</h4>
+  if (APP_CONFIG[app]) {
+    dynamicContainer.innerHTML = `<h4 style="margin: 20px 0 10px 0; font-size: 14px; color: #666; font-weight: 600;">${app} Settings</h4>`;
 
-      <label style="display: block; margin-bottom: 8px; font-weight: 600; font-size: 12px; color: #444;">HMM File (.hmm)</label>
-      <input type="text" name="hmm_file" placeholder="/path/globins4.hmm" style="width:100%; padding:10px; border:1px solid #ddd; border-radius:4px; margin-bottom: 15px;">
+    APP_CONFIG[app].fields.forEach((field, appIndex) => {
+      const fieldId = `app_field_${app}_${appIndex}`;
+      let inputHTML = '';
 
-      <label style="display: block; margin-bottom: 8px; font-weight: 600; font-size: 12px; color: #444;">FASTA File (.fa)</label>
-      <input type="text" name="fasta_file" placeholder="/path/globins45.fa" style="width:100%; padding:10px; border:1px solid #ddd; border-radius:4px; margin-bottom: 15px;">
-    `;
-  } else if (app === 'GROMACS') {
-    dynamicContainer.innerHTML = `
-      <h4 style="margin: 20px 0 10px 0; font-size: 14px; color: #666; font-weight: 600;">GROMACS Settings</h4>
+      if (field.type === 'select') {
+        inputHTML = `
+          <select name="${field.name}" style="width:100%; padding:10px; border:1px solid #ddd; border-radius:4px; margin-bottom: 15px; background:white;">
+            ${(field.options || []).map(opt => `<option value="${opt}">${opt}</option>`).join('')}
+          </select>
+        `;
+      } else if (field.type === 'file') {
+        inputHTML = `
+          <div style="display:flex; gap:8px; align-items:center; margin-bottom:15px;">
+            <input type="text" id="${fieldId}" name="${field.name}" placeholder="${field.placeholder || ''}" style="flex:1; padding:10px; border:1px solid #ddd; border-radius:4px;">
+            <button type="button" onclick="openFileBrowser('${fieldId}')" style="padding:8px 12px; background:#4f46e5; color:white; border:none; border-radius:4px; cursor:pointer;">Browse</button>
+          </div>
+        `;
+      } else {
+        const isPathField = field.name.includes('file') || field.name.includes('path') || field.name.includes('dir') || field.label.toLowerCase().includes('file') || field.label.toLowerCase().includes('model');
+        if (isPathField) {
+           const isDir = field.name.includes('dir') || field.label.toLowerCase().includes('directory');
+           inputHTML = `
+            <div style="display:flex; gap:8px; align-items:center; margin-bottom:15px;">
+              <input type="text" id="${fieldId}" name="${field.name}" placeholder="${field.placeholder || ''}" style="flex:1; padding:10px; border:1px solid #ddd; border-radius:4px;">
+              <button type="button" onclick="${isDir ? 'openDirBrowser' : 'openFileBrowser'}('${fieldId}')" style="padding:8px 12px; background:#4f46e5; color:white; border:none; border-radius:4px; cursor:pointer;">Browse</button>
+            </div>
+          `;
+        } else {
+          inputHTML = `<input type="${field.type}" name="${field.name}" placeholder="${field.placeholder || ''}" style="width:100%; padding:10px; border:1px solid #ddd; border-radius:4px; margin-bottom: 15px;">`;
+        }
+      }
 
-      <label style="display: block; margin-bottom: 8px; font-weight: 600; font-size: 12px; color: #444;">TPR File</label>
-      <input type="text" name="input_file" placeholder="/path/to/topol.tpr" style="width:100%; padding:10px; border:1px solid #ddd; border-radius:4px; margin-bottom: 15px;">
-
-      <label style="display: block; margin-bottom: 8px; font-weight: 600; font-size: 12px; color: #444;">Extra Arguments</label>
-      <input type="text" name="arguments" placeholder="-v" style="width:100%; padding:10px; border:1px solid #ddd; border-radius:4px; margin-bottom: 15px;">
-    `;
-  } else if (app === 'LAMMPS') {
-    dynamicContainer.innerHTML = `
-      <h4 style="margin: 20px 0 10px 0; font-size: 14px; color: #666; font-weight: 600;">LAMMPS Settings</h4>
-
-      <label style="display: block; margin-bottom: 8px; font-weight: 600; font-size: 12px; color: #444;">Input Script</label>
-      <input type="text" name="input_file" placeholder="/path/to/input.lmp" style="width:100%; padding:10px; border:1px solid #ddd; border-radius:4px; margin-bottom: 15px;">
-
-      <label style="display: block; margin-bottom: 8px; font-weight: 600; font-size: 12px; color: #444;">Arguments</label>
-      <input type="text" name="arguments" placeholder="" style="width:100%; padding:10px; border:1px solid #ddd; border-radius:4px; margin-bottom: 15px;">
-    `;
-  } else if (app === 'NAMD') {
-    dynamicContainer.innerHTML = `
-      <h4 style="margin: 20px 0 10px 0; font-size: 14px; color: #666; font-weight: 600;">NAMD Settings</h4>
-
-      <label style="display: block; margin-bottom: 8px; font-weight: 600; font-size: 12px; color: #444;">Config File</label>
-      <input type="text" name="input_file" placeholder="/path/to/config.namd" style="width:100%; padding:10px; border:1px solid #ddd; border-radius:4px; margin-bottom: 15px;">
-    `;
-  } else if (app === 'OpenFOAM') {
-    dynamicContainer.innerHTML = `
-      <h4 style="margin: 20px 0 10px 0; font-size: 14px; color: #666; font-weight: 600;">OpenFOAM Settings</h4>
-
-      <label style="display: block; margin-bottom: 8px; font-weight: 600; font-size: 12px; color: #444;">Case Directory</label>
-      <input type="text" name="workdir" placeholder="/path/to/case" style="width:100%; padding:10px; border:1px solid #ddd; border-radius:4px; margin-bottom: 15px;">
-    `;
-  } else if (app === 'WRF-ARW') {
-    dynamicContainer.innerHTML = `
-      <h4 style="margin: 20px 0 10px 0; font-size: 14px; color: #666; font-weight: 600;">WRF-ARW Settings</h4>
-
-      <label style="display: block; margin-bottom: 8px; font-weight: 600; font-size: 12px; color: #444;">namelist.input</label>
-      <input type="text" name="input_file" placeholder="/path/to/namelist.input" style="width:100%; padding:10px; border:1px solid #ddd; border-radius:4px; margin-bottom: 15px;">
-    `;
-  } else if (app === 'HMMER') {
-    dynamicContainer.innerHTML = `
-      <h4 style="margin: 20px 0 10px 0; font-size: 14px; color: #666; font-weight: 600;">HMMER Settings</h4>
-
-      <label style="display: block; margin-bottom: 8px; font-weight: 600; font-size: 12px; color: #444;">HMM File (.hmm)</label>
-      <input type="text" name="hmm_file" placeholder="/path/globins4.hmm" style="width:100%; padding:10px; border:1px solid #ddd; border-radius:4px; margin-bottom: 15px;">
-
-      <label style="display: block; margin-bottom: 8px; font-weight: 600; font-size: 12px; color: #444;">FASTA File (.fa)</label>
-      <input type="text" name="fasta_file" placeholder="/path/globins45.fa" style="width:100%; padding:10px; border:1px solid #ddd; border-radius:4px; margin-bottom: 15px;">
-    `;
-  } else if (app === 'MUMmer') {
-    dynamicContainer.innerHTML = `
-      <h4 style="margin: 20px 0 10px 0; font-size: 14px; color: #666; font-weight: 600;">MUMmer Settings</h4>
-
-      <label style="display: block; margin-bottom: 8px; font-weight: 600; font-size: 12px; color: #444;">Input FASTA File</label>
-      <input type="text" name="input_file" placeholder="/path/to/input.fasta" style="width:100%; padding:10px; border:1px solid #ddd; border-radius:4px; margin-bottom: 15px;">
-
-      <label style="display: block; margin-bottom: 8px; font-weight: 600; font-size: 12px; color: #444;">Extra Arguments</label>
-      <input type="text" name="arguments" placeholder="-maxmatch" style="width:100%; padding:10px; border:1px solid #ddd; border-radius:4px; margin-bottom: 15px;">
-    `;
+      dynamicContainer.innerHTML += `
+        <label style="display: block; margin-bottom: 8px; font-weight: 600; font-size: 12px; color: #444;">${field.label}</label>
+        ${inputHTML}
+      `;
+    });
   }
-  // Add more applications as needed
 }
 
 // ======= BUILDER FILE UPLOAD =======
@@ -2650,22 +2886,7 @@ function createHPCField(type) {
 
     case "application":
       field.label = "HPC Application";
-      field.options = [
-        // Bioinformatics
-        "MUMmer", "HMMER", "MEME", "PHYLIP", "mpiBLAST", "ClustalW",
-
-        // Molecular Dynamics
-        "NAMD_CPU", "NAMD_GPU", "LAMMPS", "GROMACS",
-
-        // CFD
-        "OpenFOAM", "SU2",
-
-        // Quantum / Material
-        "QuantumEspresso", "Abinit", "CP2K", "NWChem",
-
-        // Weather & Climate
-        "WRF", "WPS", "ARWPost", "RegCM", "MOM", "ROMS"
-      ];
+      field.options = Object.values(APPLICATION_GROUPS).flat();
       break;
 
     case "jobname":

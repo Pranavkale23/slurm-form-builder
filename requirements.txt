@@ -3,3 +3,6 @@ flask-mysqldb==2.0.0
 mysqlclient==2.2.4
 Werkzeug==3.1.5
 pymysql==1.0.3
+paramiko==3.4.0
+scp==0.14.5
+ldap3==2.9.1

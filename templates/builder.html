@@ -2,6 +2,7 @@
 <html>
 
 <head>
+  <link href="https://fonts.googleapis.com/css2?family=Outfit:wght@400;500;600;700;800&display=swap" rel="stylesheet">
   <title>Form Builder</title>
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
 
@@ -15,6 +16,7 @@
   <!-- ===== Custom CSS ===== -->
   <link rel="stylesheet" href="/static/style.css">
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css" />
 </head>
 
 <body>
@@ -30,17 +32,32 @@
       </div>
     </div>
     <div class="top-nav-actions">
-      <a href="/form" target="_blank" class="btn btn-outline">Live</a>
-      <button onclick="previewForm(); document.getElementById('preview-modal').style.display='flex'" class="btn btn-success">Preview</button>
+      <span class="nav-user">Logged in as <strong>{{ username }}</strong></span>
+      <a href="/logout" style="background: rgba(255, 255, 255, 0.4); backdrop-filter: blur(10px); color: #1e293b; border: 1px solid rgba(255, 255, 255, 0.8); box-shadow: 0 4px 10px rgba(0, 0, 0, 0.05); border-radius: 12px; font-weight: 600;" class="btn btn-outline">Logout</a>
+      <a href="/form" target="_blank" style="background: rgba(255, 255, 255, 0.4); backdrop-filter: blur(10px); color: #1e293b; border: 1px solid rgba(255, 255, 255, 0.8); box-shadow: 0 4px 10px rgba(0, 0, 0, 0.05); border-radius: 12px; font-weight: 600;" class="btn btn-outline">Live</a>
+      <button onclick="previewForm(); document.getElementById('preview-modal').style.display='flex'" style="background: rgba(255, 255, 255, 0.4); backdrop-filter: blur(10px); color: #1e293b; border: 1px solid rgba(255, 255, 255, 0.8); box-shadow: 0 4px 10px rgba(0, 0, 0, 0.05); border-radius: 12px; font-weight: 600;" class="btn btn-success" >Preview</button>
       <div class="dropdown">
-        <button class="btn btn-secondary dropdown-toggle">Template</button>
+        <button style="background: rgba(255, 255, 255, 0.4); backdrop-filter: blur(10px); color: #1e293b; border: 1px solid rgba(255, 255, 255, 0.8); box-shadow: 0 4px 10px rgba(0, 0, 0, 0.05); border-radius: 12px; font-weight: 600;" class="btn btn-secondary dropdown-toggle">Template</button>
         <div class="dropdown-menu">
           <button type="button" onclick="saveTemplate()" class="dropdown-item">Save Template</button>
-          <button type="button" onclick="loadTemplate()" class="dropdown-item">Load Template</button>
-          <button type="button" onclick="renameTemplate()" class="dropdown-item">Rename Template</button>
+          <button type="button" onclick="openTemplateManager()" class="dropdown-item">Manage Templates</button>
         </div>
       </div>
-      <button onclick="saveForm()" class="btn btn-primary">Save Form</button>
+      <button onclick="saveForm()" class="btn btn-primary" style="border-radius: 12px; background: linear-gradient(135deg, #8b5cf6, #ec4899); box-shadow: 0 8px 20px rgba(236, 72, 153, 0.35); border: none;">Save Form</button>
+    </div>
+  </div>
+  <div id="template-manager-modal" class="modal-overlay" style="display:none;">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h3>Your Templates</h3>
+        <button onclick="closeTemplateManager()" style="background: rgba(255, 255, 255, 0.4); backdrop-filter: blur(10px); color: #1e293b; border: 1px solid rgba(255, 255, 255, 0.8); box-shadow: 0 4px 10px rgba(0, 0, 0, 0.05); border-radius: 12px; font-weight: 600;" class="btn-close">&times;</button>
+      </div>
+      <div class="modal-body">
+        <div id="template-manager-list" class="template-manager-list">Loading templates...</div>
+      </div>
+      <div class="modal-footer">
+        <button onclick="closeTemplateManager()" style="background: rgba(255, 255, 255, 0.4); backdrop-filter: blur(10px); color: #1e293b; border: 1px solid rgba(255, 255, 255, 0.8); box-shadow: 0 4px 10px rgba(0, 0, 0, 0.05); border-radius: 12px; font-weight: 600;" class="btn btn-secondary">Close</button>
+      </div>
     </div>
   </div>
 
@@ -51,101 +68,101 @@
       <!-- LEFT SIDEBAR -->
       <div class="sidebar">
         <div class="tool" onclick="showGlobalSettings()"
-          style="background: var(--primary); color: white; margin-bottom: 20px; font-weight: 600; text-align: center;">
-          🎨 Form Design</div>
+          style="background: linear-gradient(135deg, #8b5cf6, #d946ef); color: white; margin-bottom: 24px; font-weight: 700; text-align: center; border: none; box-shadow: 0 10px 20px rgba(139, 92, 246, 0.3); border-radius: 16px; font-size: 16px; font-family: Outfit, sans-serif; letter-spacing: 0.5px;">
+          ✨ Form Design</div>
 
         <h3>Basic</h3>
-        <div class="tool" data-type="heading">Heading</div>
-        <div class="tool" data-type="richtext">Rich Text Block</div>
-        <div class="tool" data-type="text">Single Line Input</div>
-        <div class="tool" data-type="textarea">Multi-line Input</div>
+        <div class="tool" data-type="heading"><i class="fas fa-heading fa-fw"></i> Heading</div>
+        <div class="tool" data-type="richtext"><i class="fas fa-align-left fa-fw"></i> Rich Text Block</div>
+        <div class="tool" data-type="text"><i class="fas fa-minus fa-fw"></i> Single Line Input</div>
+        <div class="tool" data-type="textarea"><i class="fas fa-align-justify fa-fw"></i> Multi-line Input</div>
 
 
         <h3>Personal</h3>
-        <div class="tool" data-type="name">Name</div>
-        <div class="tool" data-type="email">Email</div>
-        <div class="tool" data-type="phone">Phone</div>
-        <div class="tool" data-type="link">Link</div>
-        <div class="tool" data-type="address">Address</div>
+        <div class="tool" data-type="name"><i class="fas fa-user fa-fw"></i> Name</div>
+        <div class="tool" data-type="email"><i class="fas fa-envelope fa-fw"></i> Email</div>
+        <div class="tool" data-type="phone"><i class="fas fa-phone fa-fw"></i> Phone</div>
+        <div class="tool" data-type="link"><i class="fas fa-link fa-fw"></i> Link</div>
+        <div class="tool" data-type="address"><i class="fas fa-map-marker-alt fa-fw"></i> Address</div>
 
         <h3>Date & Time</h3>
-        <div class="tool" data-type="date">Date</div>
-        <div class="tool" data-type="time">Time</div>
+        <div class="tool" data-type="date"><i class="fas fa-calendar fa-fw"></i> Date</div>
+        <div class="tool" data-type="time"><i class="fas fa-clock fa-fw"></i> Time</div>
 
         <h3>Survey</h3>
-        <div class="tool" data-type="scale">Scale Rating</div>
-        <div class="tool" data-type="star">Star Rating</div>
+        <div class="tool" data-type="scale"><i class="fas fa-arrows-alt-h fa-fw"></i> Scale Rating</div>
+        <div class="tool" data-type="star"><i class="fas fa-star fa-fw"></i> Star Rating</div>
 
         <h3>Choice</h3>
-        <div class="tool" data-type="radio">Single Choice</div>
-        <div class="tool" data-type="checkbox">Multiple Choice</div>
-        <div class="tool" data-type="select">Drop Down</div>
+        <div class="tool" data-type="radio"><i class="fas fa-dot-circle fa-fw"></i> Single Choice</div>
+        <div class="tool" data-type="checkbox"><i class="fas fa-check-square fa-fw"></i> Multiple Choice</div>
+        <div class="tool" data-type="select"><i class="fas fa-caret-square-down fa-fw"></i> Drop Down</div>
 
         <h3>Embed</h3>
-        <div class="tool" data-type="image">Image</div>
-        <div class="tool" data-type="video">Video</div>
-        <div class="tool" data-type="audio">Audio</div>
+        <div class="tool" data-type="image"><i class="fas fa-image fa-fw"></i> Image</div>
+        <div class="tool" data-type="video"><i class="fas fa-video fa-fw"></i> Video</div>
+        <div class="tool" data-type="audio"><i class="fas fa-music fa-fw"></i> Audio</div>
 
         <h3>Others</h3>
-        <div class="tool" data-type="file">File Upload</div>
-        <div class="tool" data-type="signature">Signature</div>
-        <div class="tool" data-type="recaptcha">reCAPTCHA</div>
+        <div class="tool" data-type="file"><i class="fas fa-file-upload fa-fw"></i> File Upload</div>
+        <div class="tool" data-type="signature"><i class="fas fa-signature fa-fw"></i> Signature</div>
+        <div class="tool" data-type="recaptcha"><i class="fas fa-shield-alt fa-fw"></i> reCAPTCHA</div>
 
         <h3>HPC Applications</h3>
         <p>Select the application you want to run on cluster</p>
-        <div class="tool" data-type="application">HPC Application</div>
+        <div class="tool" data-type="application"><i class="fas fa-microchip fa-fw"></i> HPC Application</div>
 
         <h3>HPC Job Configuration (Basic)</h3>
 
-        <div class="tool" data-type="jobname">Job Name</div>
-        <div class="tool" data-type="account">Account (leave blank if default)</div>
+        <div class="tool" data-type="jobname"><i class="fas fa-id-card fa-fw"></i> Job Name</div>
+        <div class="tool" data-type="account"><i class="fas fa-piggy-bank fa-fw"></i> Account (leave blank if default)</div>
 
-        <div class="tool" data-type="partition">Partition</div>
-        <div class="tool" data-type="qos">Quality of Service</div>
+        <div class="tool" data-type="partition"><i class="fas fa-server fa-fw"></i> Partition</div>
+        <div class="tool" data-type="qos"><i class="fas fa-tachometer-alt fa-fw"></i> Quality of Service</div>
 
-        <div class="tool" data-type="nodes">Number of Nodes</div>
-        <div class="tool" data-type="ntasks">Total Tasks (MPI Ranks)</div>
-        <div class="tool" data-type="ntasks_per_node">Tasks Per Node</div>
-        <div class="tool" data-type="cpus_per_task">CPUs Per Task (OMP Threads)</div>
+        <div class="tool" data-type="nodes"><i class="fas fa-network-wired fa-fw"></i> Number of Nodes</div>
+        <div class="tool" data-type="ntasks"><i class="fas fa-tasks fa-fw"></i> Total Tasks (MPI Ranks)</div>
+        <div class="tool" data-type="ntasks_per_node"><i class="fas fa-sitemap fa-fw"></i> Tasks Per Node</div>
+        <div class="tool" data-type="cpus_per_task"><i class="fas fa-microchip fa-fw"></i> CPUs Per Task (OMP Threads)</div>
 
-        <div class="tool" data-type="gpus">GPUs per Node</div>
-        <div class="tool" data-type="memory">Memory per Node (GB)</div>
+        <div class="tool" data-type="gpus"><i class="fas fa-memory fa-fw"></i> GPUs per Node</div>
+        <div class="tool" data-type="memory"><i class="fas fa-sd-card fa-fw"></i> Memory per Node (GB)</div>
 
-        <div class="tool" data-type="walltime">Wall Time (HH:MM:SS)</div>
+        <div class="tool" data-type="walltime"><i class="fas fa-hourglass-half fa-fw"></i> Wall Time (HH:MM:SS)</div>
 
-        <div class="tool" data-type="command">Execution Command (srun/mpirun)</div>
-        <div class="tool" data-type="script_block">Custom Script Commands (Multi-line)</div>
+        <div class="tool" data-type="command"><i class="fas fa-terminal fa-fw"></i> Execution Command (srun/mpirun)</div>
+        <div class="tool" data-type="script_block"><i class="fas fa-file-code fa-fw"></i> Custom Script Commands (Multi-line)</div>
 
         <h3>Advanced Settings</h3>
         <!-- Scheduling -->
-        <div class="tool" data-type="dependency">Job Dependency</div>
-        <div class="tool" data-type="array">Job Array</div>
-        <div class="tool" data-type="constraint">Node Constraint</div>
-        <div class="tool" data-type="nodelist">Specific Node List</div>
-        <div class="tool" data-type="exclusive">Node Usage (Shared/Exclusive)</div>
+        <div class="tool" data-type="dependency"><i class="fas fa-project-diagram fa-fw"></i> Job Dependency</div>
+        <div class="tool" data-type="array"><i class="fas fa-layer-group fa-fw"></i> Job Array</div>
+        <div class="tool" data-type="constraint"><i class="fas fa-lock fa-fw"></i> Node Constraint</div>
+        <div class="tool" data-type="nodelist"><i class="fas fa-list-ol fa-fw"></i> Specific Node List</div>
+        <div class="tool" data-type="exclusive"><i class="fas fa-user-lock fa-fw"></i> Node Usage (Shared/Exclusive)</div>
 
         <!-- Runtime -->
-        <div class="tool" data-type="workdir">Working Directory</div>
-        <div class="tool" data-type="email">Email Notification</div>
+        <div class="tool" data-type="workdir"><i class="fas fa-folder-open fa-fw"></i> Working Directory</div>
+        <div class="tool" data-type="email"><i class="fas fa-envelope fa-fw"></i> Email Notification</div>
 
 
         <h3>Environment & Execution</h3>
 
-        <div class="tool" data-type="modules">Modules (module load)</div>
-        <div class="tool" data-type="source">Source Script</div>
-        <div class="tool" data-type="env">Environment Variables</div>
-        <div class="tool" data-type="ulimit">Ulimit Settings</div>
+        <div class="tool" data-type="modules"><i class="fas fa-cubes fa-fw"></i> Modules (module load)</div>
+        <div class="tool" data-type="source"><i class="fas fa-file-import fa-fw"></i> Source Script</div>
+        <div class="tool" data-type="env"><i class="fas fa-cog fa-fw"></i> Environment Variables</div>
+        <div class="tool" data-type="ulimit"><i class="fas fa-sliders-h fa-fw"></i> Ulimit Settings</div>
 
         <h3>Performance Tuning (Advanced Users)</h3>
 
-        <div class="tool" data-type="cpu_bind">CPU Binding</div>
-        <div class="tool" data-type="gpu_bind">GPU Binding</div>
-        <div class="tool" data-type="numa">NUMA Control</div>
-        <div class="tool" data-type="hint">SLURM Hint (compute_bound/memory_bound)</div>
+        <div class="tool" data-type="cpu_bind"><i class="fas fa-link fa-fw"></i> CPU Binding</div>
+        <div class="tool" data-type="gpu_bind"><i class="fas fa-link fa-fw"></i> GPU Binding</div>
+        <div class="tool" data-type="numa"><i class="fas fa-project-diagram fa-fw"></i> NUMA Control</div>
+        <div class="tool" data-type="hint"><i class="fas fa-lightbulb fa-fw"></i> SLURM Hint (compute_bound/memory_bound)</div>
 
         <h3>Layout</h3>
-        <div class="tool" data-type="section">Section</div>
-        <div class="tool" data-type="spacer">Spacer</div>
+        <div class="tool" data-type="section"><i class="fas fa-columns fa-fw"></i> Section</div>
+        <div class="tool" data-type="spacer"><i class="fas fa-arrows-alt-v fa-fw"></i> Spacer</div>
       </div>
 
       <!-- CENTER CANVAS -->
@@ -160,14 +177,14 @@
         <div id="preview-modal"
           style="display:none; position:fixed; top:0; left:0; width:100%; height:100%; background:rgba(0,0,0,0.5); z-index:1000; justify-content:center; align-items:center;">
           <div
-            style="background:white; width:90%; height:90%; border-radius:12px; display:flex; flex-direction:column; overflow:hidden;">
+            style="background: linear-gradient(135deg, #e0c3fc 0%, #8ec5fc 100%); width:90%; height:90%; border-radius:12px; display:flex; flex-direction:column; overflow:hidden; position: relative;">
             <div
-              style="padding:15px; border-bottom:1px solid #ddd; display:flex; justify-content:between; align-items:center;">
-              <h3>Form Preview</h3>
+              style="padding:15px; border-bottom:1px solid rgba(255,255,255,0.3); display:flex; justify-content:space-between; align-items:center; background: rgba(255,255,255,0.2); backdrop-filter: blur(10px); z-index: 10;">
+              <h3 style="margin:0; color: #1e293b;">Form Preview</h3>
               <button onclick="document.getElementById('preview-modal').style.display='none'"
-                style="border:none; background:none; font-size:20px; cursor:pointer;">&times;</button>
+                style="background:none; border:none; font-size:24px; cursor:pointer; color: #1e293b;">&times;</button>
             </div>
-            <div id="preview" style="flex:1; overflow:auto; padding:20px; background:#f0f0f0;"></div>
+            <div id="preview" class="render-body" style="flex:1; overflow:auto; padding:40px 20px; z-index: 1; position: relative;"></div>
           </div>
         </div>
 
@@ -260,16 +277,17 @@
             <p style="margin: 0; font-size: 14px; color: #64748b;">View active and recent HPC jobs submitted through this application.</p>
           </div>
           <div style="display:flex; gap:10px; flex-wrap:wrap; align-items:center;">
-            <button class="btn-primary" onclick="loadJobs()" style="background:white; color:var(--primary); border:1px solid var(--border-color);">Refresh</button>
+            <button style="background: rgba(255, 255, 255, 0.4); backdrop-filter: blur(10px); color: #1e293b; border: 1px solid rgba(255, 255, 255, 0.8); box-shadow: 0 4px 10px rgba(0, 0, 0, 0.05); border-radius: 12px; font-weight: 600;" class="btn-primary" onclick="loadJobs()" >Refresh</button>
+            <button style="background: rgba(255, 255, 255, 0.4); backdrop-filter: blur(10px); color: #1e293b; border: 1px solid rgba(255, 255, 255, 0.8); box-shadow: 0 4px 10px rgba(0, 0, 0, 0.05); border-radius: 12px; font-weight: 600;" class="btn-secondary" onclick="toggleAutoRefresh()" id="auto-refresh-btn" >Auto Refresh: OFF</button>
             <div id="jobs-status-badge" style="font-size:14px; color:#64748b;"></div>
           </div>
         </div>
 
         <div style="display:flex; gap:10px; margin-bottom:20px; flex-wrap:wrap;">
-          <button class="job-filter-btn active" data-filter="all" onclick="filterJobs('all')" style="padding:10px 16px; border:1px solid #d1d5db; border-radius:8px; background:#4f46e5; color:white; cursor:pointer;">All</button>
-          <button class="job-filter-btn" data-filter="running" onclick="filterJobs('running')" style="padding:10px 16px; border:1px solid #d1d5db; border-radius:8px; background:white; color:#374151; cursor:pointer;">Running</button>
-          <button class="job-filter-btn" data-filter="pending" onclick="filterJobs('pending')" style="padding:10px 16px; border:1px solid #d1d5db; border-radius:8px; background:white; color:#374151; cursor:pointer;">Pending</button>
-          <button class="job-filter-btn" data-filter="completed" onclick="filterJobs('completed')" style="padding:10px 16px; border:1px solid #d1d5db; border-radius:8px; background:white; color:#374151; cursor:pointer;">Finished</button>
+          <button class="job-filter-btn active" data-filter="all" onclick="filterJobs('all')" >All</button>
+          <button class="job-filter-btn" data-filter="running" onclick="filterJobs('running')" >Running</button>
+          <button class="job-filter-btn" data-filter="pending" onclick="filterJobs('pending')" >Pending</button>
+          <button class="job-filter-btn" data-filter="completed" onclick="filterJobs('completed')" >Finished</button>
         </div>
 
         <div id="jobs-list">
@@ -288,7 +306,7 @@
 
   <div id="job-details-modal" style="display:none; position:fixed; inset:0; background:rgba(15,23,42,0.75); z-index:2000; justify-content:center; align-items:center; padding:20px;">
     <div style="background:white; width:100%; max-width:900px; border-radius:18px; max-height:90vh; overflow:auto; padding:24px; position:relative; box-shadow:0 25px 80px rgba(15,23,42,0.35);">
-      <button onclick="closeJobDetails()" style="position:absolute; top:18px; right:18px; border:none; background:#ef4444; color:white; width:36px; height:36px; border-radius:999px; font-size:18px; cursor:pointer;">&times;</button>
+      <button onclick="closeJobDetails()" >&times;</button>
       <h2 id="job-details-title">Job Details</h2>
       <div id="job-details-content" style="margin-top:20px; display:grid; gap:16px;">
         <div id="job-details-summary" style="display:grid; grid-template-columns:1fr 1fr; gap:16px;"></div>
@@ -301,8 +319,9 @@
           <ul id="job-details-timeline" style="padding-left:18px; color:#334155;"></ul>
         </div>
         <div>
-          <h3>Paths</h3>
+          <h3>Paths & Downloads</h3>
           <p id="job-details-paths" style="white-space:pre-wrap; color:#334155;"></p>
+          <div id="job-details-downloads" style="display:flex; gap:10px; flex-wrap:wrap; margin-top:10px;"></div>
         </div>
         <div>
           <h3>Submitted Form</h3>
@@ -310,11 +329,22 @@
         </div>
         <div>
           <h3>Cluster Usage</h3>
-          <pre id="job-details-usage" style="background:#f8fafc; border:1px solid #e2e8f0; padding:16px; border-radius:12px; overflow:auto; max-height:260px;"></pre>
+          <div id="job-details-resource-summary" style="display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 12px; margin-bottom: 16px;">
+            <!-- Resource summary will be populated here -->
+          </div>
+          <pre id="job-details-usage" style="background:#f8fafc; border:1px solid #e2e8f0; padding:16px; border-radius:12px; overflow:auto; max-height:260px; font-size:12px;"></pre>
         </div>
       </div>
     </div>
   </div>
 </body>
+
+<!-- Directory Browser Popup -->
+<div id="dirBrowser" style="display:none; position:fixed; top:10%; left:50%; transform:translateX(-50%);
+background:white; padding:20px; width:400px; max-height:400px; overflow:auto; border-radius:10px; z-index:9999;">
+  <h3>Select Directory</h3>
+  <div id="dirList"></div>
+  <button onclick="closeDirBrowser()">Close</button>
+</div>
 
 </html>
